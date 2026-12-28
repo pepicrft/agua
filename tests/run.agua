@@ -36,7 +36,7 @@ fn verdict(name: Str, ok: Bool, ran: Ran) -> Int needs Console {
 fn has_text(whole: Str, part: Str) -> Bool { whole.split(part).len() > 1 }
 
 fn own_tests(under: Under) -> Int needs Console, Files, Process fails FileError {
-  let paths = ["tests/semantics.agua", "tests/modules.agua", "compiler", "std/ascii", "std/hash", "std/crypt", "std/signature", "std/x509", "std/tls", "std/dns", "std/http", "examples/hello.agua", "examples/bank.agua", "examples/tree.agua"]
+  let paths = ["tests/semantics.agua", "tests/modules.agua", "compiler", "std/ascii", "std/hash", "std/crypt", "std/signature", "std/x509", "std/tls", "std/dns", "std/http", "std/http2", "std/protobuf", "std/grpc", "examples/hello.agua", "examples/bank.agua", "examples/tree.agua"]
   for path in paths with failed = 0 {
     let ran = agua(under, ["test", path])?
     failed + verdict("agua test ${path}", ran.status == 0, ran)
@@ -239,7 +239,8 @@ fn network(under: Under) -> Int needs Console, Files, Process fails FileError {
       let built = agua(under, ["build", "tests/net.agua", "-o", "${folder}/program"] ++ how)?
       let ran = if built.status == 0 { agua(Under { ..under, agua: "${folder}/program" }, [port, secure, "tests/tls/root.pem", "tests/tls/other.pem"])? } else { built }
       failed + verdict("talks HTTP to a server${if how == [] { "" } else { ", through clang" }}", ran == Ran { status: 0, output: expected }, ran)
-    } + remote(under, "http://localhost:${port}")?
+    } + remote(under, "http://localhost:${port}")? + remote_secure(under, "https://localhost:${secure}")?
+      + remote_grpc(under, Files.read("${folder}/port-grpc")?, Files.read("${folder}/port-grpcs")?)?
   }
   let _ = Process.run(["sh", "-c", "kill \$(cat \"\$0/server\")", folder])
   failed
@@ -286,6 +287,57 @@ fn remote(under: Under, server: Str) -> Int needs Console, Files, Process fails 
   let same = first == Ran { status: 0, output: "" } && second == Ran { status: 0, output: "from the remote cache\n" }
     && Process.run(["cmp", "-s", one, two]) == 0 && agua(Under { ..under, agua: two }, [])?.output == "1\n"
   failed + lost + verdict("remote cache: an optimized program is shared", same, second)
+}
+
+fn remote_secure(under: Under, server: Str) -> Int needs Console, Files, Process fails FileError {
+  let args = ["AGUA_REMOTE_CACHE=${server}/secret", "AGUA_REMOTE_CACHE_TOKEN=sesame", under.agua, "test", "${under.folder}/good.agua", "--runs", "9"]
+  let through = Under { ..under, agua: "env" }
+  let trusted = ["SSL_CERT_FILE=tests/tls/root.pem"] ++ args
+  let first = agua(through, trusted)?
+  let second = agua(through, trusted)?
+  let other = agua(through, ["SSL_CERT_FILE=tests/tls/other.pem"] ++ args)?
+  verdict("remote cache: a result is shared over https", first.status == 0 && second == Ran { status: 0, output: "from the remote cache\n${first.output}" }, second)
+    + verdict("remote cache: a server that nobody vouches for is not used", other.status == 0 && other.output.starts_with("the remote cache is not used: http.NotSecure("), other)
+}
+
+// The same cache over gRPC, and work on another machine. What goes wrong depends on the instance; tests/reapi.py has the list.
+fn remote_grpc(under: Under, port: Str, secure: Str) -> Int needs Console, Files, Process fails FileError {
+  let good = "${under.folder}/good.agua"
+  let bad = "${under.folder}/bad.agua"
+  let passed = "ok    f: held for 500 inputs\n\n1 passed, 0 failed\n"
+  let away = "ran on a remote worker\n${passed}"
+  let cache = "AGUA_REMOTE_CACHE=grpc://localhost:${port}"
+  let worker = "AGUA_REMOTE_EXECUTION=grpc://localhost:${port}"
+  let again = [under.agua, "test", good]
+  let all = [
+    Sharing { name: "nothing is shared yet", at: "a", args: [cache] ++ again, status: 0, says: passed },
+    Sharing { name: "a passed test is shared", at: "a", args: [cache] ++ again, status: 0, says: "from the remote cache\n${passed}" },
+    Sharing { name: "damaged data is not used", at: "spoiled", args: [cache] ++ again, status: 0, says: passed },
+    Sharing { name: "damaged data is still not used", at: "spoiled", args: [cache] ++ again, status: 0, says: passed },
+    Sharing { name: "a refusal is an error", at: "secret", args: [cache, "AGUA_REMOTE_CACHE_TOKEN=x"] ++ again, status: 2, says: "the remote server refused this machine; check AGUA_REMOTE_CACHE_TOKEN and AGUA_REMOTE_HEADERS: gRPC status 16, who are you\n" },
+    Sharing { name: "a worker runs a test", at: "a", args: [worker] ++ again, status: 0, says: away },
+    Sharing { name: "a worker's result is shared", at: "a", args: [worker] ++ again, status: 0, says: "from the remote cache\n${passed}" },
+    Sharing { name: "another platform is other work", at: "a", args: [worker, "AGUA_REMOTE_PLATFORM=OSFamily=linux,Arch=any"] ++ again, status: 0, says: away },
+    Sharing { name: "a test that fails there fails here", at: "a", args: [worker, under.agua, "test", bad], status: 1, says: "ran on a remote worker\nFAIL  f\n" },
+    Sharing { name: "a cut connection is taken up again", at: "cut", args: [worker] ++ again, status: 0, says: away },
+    Sharing { name: "lost work is started again", at: "lost", args: [worker] ++ again, status: 0, says: away },
+    Sharing { name: "a full queue is waited for", at: "busy", args: [worker] ++ again, status: 0, says: away },
+    Sharing { name: "a damaged result of a worker is an error", at: "spoiled", args: [worker] ++ again, status: 2, says: "remote execution failed: the output of the worker is damaged or gone\n" },
+    Sharing { name: "a worker without clang is an error", at: "bare", args: [worker] ++ again, status: 2, says: "ran on a remote worker\nthe remote worker has no clang" },
+    Sharing { name: "a hidden token is an error", at: "a", args: [worker, "AGUA_REMOTE_CACHE_TOKEN="] ++ again, status: 2, says: "remote execution needs a token" },
+    Sharing { name: "a worker is reached over TLS", at: "secret", args: ["AGUA_REMOTE_EXECUTION=grpcs://localhost:${secure}", "SSL_CERT_FILE=tests/tls/root.pem", "AGUA_REMOTE_HEADERS=authorization=Bearer sesame"] ++ again, status: 0, says: away },
+  ]
+  let through = Under { ..under, agua: "env" }
+  let failed = for s in all with failed = 0 {
+    let ran = agua(through, ["AGUA_REMOTE_INSTANCE=${s.at}"] ++ s.args)?
+    failed + verdict("gRPC: ${s.name}", ran.status == s.status && ran.output.starts_with(s.says), ran)
+  }
+  let one = "${under.folder}/away"
+  let two = "${under.folder}/here"
+  let there = agua(through, [worker, under.agua, "build", "tests/runtime.agua", "--optimize", "-o", one])?
+  let here = agua(under, ["build", "tests/runtime.agua", "--optimize", "-o", two])?
+  let same = there == Ran { status: 0, output: "ran on a remote worker\n" } && here.status == 0 && Process.run(["cmp", "-s", one, two]) == 0
+  failed + verdict("gRPC: a worker builds the same program", same, there)
 }
 
 // A program contains only what it reaches of the modules it uses.

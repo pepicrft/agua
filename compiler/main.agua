@@ -333,19 +333,71 @@ fn build(file: Str, out: Str, target: Option<Str>) -> Int needs Clock, Console, 
   } else {
     let c = to_c(file, false)?
     let flags = small("-O2")
-    let shared = shared_result("program", c, flags)?
-    match recalled(shared)? {
-      Hit(program) => Files.write_program(out, program) catch { e => fail "cannot write ${out}: ${explain(e)}" }
-      other => {
-        let folder = Process.temp_dir()
-        let result = built(c, flags, folder, out)
-        Files.remove(folder) catch { _ => () }
-        if result != "" { fail result }
-        if other == Miss { share(must(shared), Files.read_bytes(out) catch { e => fail explain(e) }) }
+    match remote_worker()? {
+      Some(w) => write_out(out, built_away(w, c, flags)?)?
+      None => {
+        let shared = shared_result("program", c, flags)?
+        match recalled(shared)? {
+          Hit(program) => write_out(out, program)?
+          other => {
+            let folder = Process.temp_dir()
+            let result = built(c, flags, folder, out)
+            Files.remove(folder) catch { _ => () }
+            if result != "" { fail result }
+            if other == Miss { share(must(shared), Files.read_bytes(out) catch { e => fail explain(e) }) }
+          }
+        }
       }
     }
   }
   0
+}
+
+fn write_out(out: Str, program: Bytes) needs Files fails Str { Files.write_program(out, program) catch { e => fail "cannot write ${out}: ${explain(e)}" } }
+
+// ---- Work on other machines ----
+
+// The first argument is the kind of machine the program has to run on, or nothing if any will do. The numbers are statuses
+// that no test ends with.
+fn compile_away() -> Str {
+  [
+    "command -v clang >/dev/null || exit 125",
+    "test -z \"\$0\" || test \"\$(uname -sm)\" = \"\$0\" || { uname -sm >&2; exit 124; }",
+    "runs=\$1; shift",
+    "clang -std=gnu11 -w \"\$@\" program.c -o program || exit 123",
+    "test -z \"\$runs\" || exec ./program \"\$runs\"",
+  ].join("\n")
+}
+
+fn done_away(w: Worker, j: Errand) -> Worked needs Clock, Console, Files, Net, Process, Random fails Str {
+  let o = run_errand(w, j)?
+  let errors = o.errors.copy_text(0, o.errors.byte_count()).trim()
+  match o.status {
+    125 => fail "the remote worker has no clang, which Agua compiles through; AGUA_REMOTE_PLATFORM can ask for another worker"
+    124 => fail "the remote worker is of another kind than this machine (${errors}), so its programs would not run here; AGUA_REMOTE_PLATFORM can ask for another worker"
+    123 => fail "clang on the remote worker refused the generated code: ${errors}"
+    _ => ()
+  }
+  if errors != "" { Console.print_error(errors) }
+  o
+}
+
+fn built_away(w: Worker, c: Str, flags: List<Str>) -> Bytes needs Clock, Console, Files, Net, Process, Random fails Str {
+  let o = done_away(w, Errand { c, script: compile_away(), args: [said("uname -sm").trim(), ""] ++ flags, makes_program: true })?
+  match o.program {
+    Some(program) => program
+    None => fail "the remote worker made no program"
+  }
+}
+
+// What a command for `sh` prints.
+fn said(command: Str) -> Str needs Files, Process {
+  let folder = Process.temp_dir()
+  let file = "${folder}/said"
+  let _ = Process.run(["sh", "-c", "{ ${command}; } >\"\$0\" 2>/dev/null", file])
+  let text = Files.read(file) catch { _ => "" }
+  for path in [file, folder] { Files.remove(path) catch { _ => () } }
+  text
 }
 
 // ---- Sharing what went through clang ----
@@ -356,13 +408,7 @@ fn shared_result(kind: Str, c: Str, how: List<Str>) -> Option<Shared> needs Cons
   match remote_cache()? {
     None => None
     Some(remote) => {
-      let folder = Process.temp_dir()
-      let file = "${folder}/tools"
-      let ask = "{ clang --version | head -n 2; ld -v 2>&1 | head -n 1; uname -sm; echo \"\$MACOSX_DEPLOYMENT_TARGET\"; } >\"\$0\" 2>/dev/null"
-      let _ = Process.run(["sh", "-c", ask, file])
-      let tools = Files.read(file) catch { _ => "" }
-      Files.remove(file) catch { _ => () }
-      Files.remove(folder) catch { _ => () }
+      let tools = said("clang --version | head -n 2; ld -v 2>&1 | head -n 1; uname -sm; echo \"\$MACOSX_DEPLOYMENT_TARGET\"")
       Some(Shared { remote, key: action_key([kind, tools, "${how}", c]), kind })
     }
   }
@@ -385,6 +431,17 @@ fn recalled(shared: Option<Shared>) -> Recalled needs Clock, Console, Files, Net
 // Tests see nothing of the outside world and always run alike, so passing once is enough.
 fn run_tests(file: Str, runs: Str) -> Int needs Clock, Console, Files, Net, Process, Random fails Str {
   let c = to_c(file, true)?
+  match remote_worker()? {
+    Some(w) => {
+      let o = done_away(w, Errand { c, script: compile_away(), args: ["", runs, "-O1"], makes_program: false })?
+      print_all(o.output)
+      o.status
+    }
+    None => test_here(c, runs)?
+  }
+}
+
+fn test_here(c: Str, runs: Str) -> Int needs Clock, Console, Files, Net, Process, Random fails Str {
   let shared = shared_result("stdout", c, ["-O1", runs])?
   match recalled(shared)? {
     Hit(output) => {

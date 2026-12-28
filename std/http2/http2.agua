@@ -1,0 +1,400 @@
+// The client side of HTTP/2, after RFC 9113, with one request at a time on a connection. `took` turns frames into parts of a
+// reply however they arrive, and knows nothing about connections. Only the functions at the end use the network.
+
+use ascii
+use http
+use tls
+
+pub enum Error {
+  Broken(http.Error),
+  NoHttp2, // the server speaks TLS, but not this
+  BadServer(Str),
+  Stopped(Int), // the server gave up on this request, with this code
+  GoneAway(Int), // the server takes no more requests on this connection, and did not look at this one
+  CutOff,
+}
+
+// A reply is a `Head`, any number of `Data`, sometimes another `Head`, and `End`.
+pub enum Part { Head(List<http.Header>), Data(Bytes), End }
+
+fn push_big(b: Bytes, n: Int, width: Int) -> Bytes {
+  for i in 0..width with b = b { b.push_bytes(bit_and(shift_right(n, 8 * (width - 1 - i)), 255), 1) }
+}
+fn big_at(b: Bytes, at: Int, width: Int) -> Int { for i in at..at + width with n = 0 { n * 256 + b.byte_at(i) } }
+
+fn least(a: Int, b: Int) -> Int { if a < b { a } else { b } }
+
+// ---- Compressed headers, after RFC 7541 ----
+
+// What both sides know without saying it. The first space ends a name.
+fn known_headers() -> List<http.Header> {
+  let all = ":authority|:method GET|:method POST|:path /|:path /index.html|:scheme http|:scheme https|:status 200|:status 204|:status 206|:status 304|:status 400|:status 404|:status 500|accept-charset|accept-encoding gzip, deflate|accept-language|accept-ranges|accept|access-control-allow-origin|age|allow|authorization|cache-control|content-disposition|content-encoding|content-language|content-length|content-location|content-range|content-type|cookie|date|etag|expect|expires|from|host|if-match|if-modified-since|if-none-match|if-range|if-unmodified-since|last-modified|link|location|max-forwards|proxy-authenticate|proxy-authorization|range|referer|refresh|retry-after|server|set-cookie|strict-transport-security|transfer-encoding|user-agent|vary|via|www-authenticate"
+  for line in all.split("|") with out = [] {
+    let end = line.find_text(" ", 0).or(line.size())
+    out.push(http.Header { name: line.slice(0, end), value: if end == line.size() { "" } else { line.slice(end + 1, line.size()) } })
+  }
+}
+
+// The Huffman code. Codes of one size follow each other, and so do the sizes, so the size for each byte says it all: `a` is 5
+// bits and `z` is 30. The last one is not a byte and marks the end.
+fn code_sizes() -> Str { "isxxxxxxxtzxxzxxxxxxxxzxxxxxxxxxbffhibdgffdgdbbbaaabbbbbbbcdkbhfibccccccccccccccccccccccdcdioijbkabababbbaccbbbabcbaabccccckgjixprpprrrsrssssststtrstssssqrsrsstrqprrssqsrrtqrssqqrqsrssprrrsrrsvvporsruvvvwwvtuoqvwwvwtqqvvxwwwptpqrqqsrruuttvsvwvvwwwwwxwwwwwvz" }
+
+// For each size in bits: the first code, how many there are, and where their bytes start in `bytes`.
+struct Codes { first: List<Int>, count: List<Int>, start: List<Int>, bytes: List<Int> }
+
+fn all_codes() -> Codes {
+  let sizes = code_sizes()
+  let none = Codes { first: [], count: [], start: [], bytes: [] }
+  for size in 0..31 with c = none {
+    let first = if size == 0 { 0 } else { (c.first[size - 1] + c.count[size - 1]) * 2 }
+    let bytes = for i in 0..sizes.size() with bytes = c.bytes { if sizes.byte(i) - 92 == size { bytes.push(i) } else { bytes } }
+    Codes { first: c.first.push(first), count: c.count.push(bytes.len() - c.bytes.len()), start: c.start.push(c.bytes.len()), bytes }
+  }
+}
+
+fn unpacked(c: Codes, b: Bytes) -> Bytes fails Error { unpacked_from(c, b, 0, 0, 0, empty_bytes())? }
+
+// `code` has the `size` bits before `bit` that are not used yet.
+fn unpacked_from(c: Codes, b: Bytes, bit: Int, code: Int, size: Int, out: Bytes) -> Bytes fails Error {
+  if bit == b.byte_count() * 8 {
+    // What is left over fills the last byte with ones.
+    if size > 7 || code != shift_left(1, size) - 1 { fail BadServer("a header ends in the middle of a letter") }
+    out
+  } else {
+    let code = code * 2 + bit_and(shift_right(b.byte_at(bit / 8), 7 - bit % 8), 1)
+    let size = size + 1
+    let place = code - c.first[size]
+    if place < c.count[size] {
+      let byte = c.bytes[c.start[size] + place]
+      if byte == 256 { fail BadServer("a header has an end inside") }
+      unpacked_from(c, b, bit + 1, 0, 0, out.push_bytes(byte, 1))?
+    } else {
+      unpacked_from(c, b, bit + 1, code, size, out)?
+    }
+  }
+}
+
+// Headers that the server may refer to later, oldest first. `size` is counted as in the RFC, and at most `most`.
+struct Table { known: List<http.Header>, codes: Codes, recent: List<http.Header>, size: Int, most: Int }
+
+fn new_table() -> Table { Table { known: known_headers(), codes: all_codes(), recent: [], size: 0, most: 4096 } }
+
+fn cost(h: http.Header) -> Int { h.name.size() + h.value.size() + 32 }
+
+// Forgets the oldest headers until the others fit.
+fn fitting(t: Table) -> Table {
+  let drop = for h in t.recent with d = (Table { ..t, recent: [] }) { if d.size > t.most { Table { ..d, size: d.size - cost(h) } } else { Table { ..d, recent: d.recent.push(h) } } }
+  if t.size > t.most { drop } else { t }
+}
+
+fn header_at(t: Table, i: Int) -> http.Header fails Error {
+  let recent = t.recent.len() - (i - t.known.len())
+  if i < 1 || recent < 0 { fail BadServer("it refers to a header it never sent") }
+  if i <= t.known.len() { t.known[i - 1] } else { t.recent[recent] }
+}
+
+struct Number { n: Int, after: Int }
+
+// A number that starts in the lowest `bits` of a byte.
+fn number_from(b: Bytes, at: Int, bits: Int) -> Number fails Error {
+  if at >= b.byte_count() { fail BadServer("its headers are cut off") }
+  let most = shift_left(1, bits) - 1
+  let n = bit_and(b.byte_at(at), most)
+  if n < most { Number { n, after: at + 1 } } else { longer_number(b, at + 1, 0, n)? }
+}
+
+fn longer_number(b: Bytes, at: Int, shift: Int, n: Int) -> Number fails Error {
+  if at >= b.byte_count() || shift > 21 { fail BadServer("a number in its headers is wrong") }
+  let byte = b.byte_at(at)
+  let more = n + shift_left(bit_and(byte, 127), shift)
+  if byte < 128 { Number { n: more, after: at + 1 } } else { longer_number(b, at + 1, shift + 7, more)? }
+}
+
+struct Word { text: Str, after: Int }
+
+fn word_from(t: Table, b: Bytes, at: Int) -> Word fails Error {
+  let size = number_from(b, at, 7)?
+  let end = size.after + size.n
+  if end > b.byte_count() { fail BadServer("its headers are cut off") }
+  let data = b.copy_bytes(size.after, end)
+  let plain = if b.byte_at(at) >= 128 { unpacked(t.codes, data)? } else { data }
+  // As in `http`, bytes above 127 have no agreed meaning.
+  for i in 0..plain.byte_count() { if plain.byte_at(i) > 127 { fail BadServer("a header is not plain text") } }
+  Word { text: plain.copy_text(0, plain.byte_count()), after: end }
+}
+
+struct Headers { table: Table, all: List<http.Header> }
+
+fn headers_from(t: Table, b: Bytes, at: Int, out: List<http.Header>) -> Headers fails Error {
+  if at == b.byte_count() {
+    Headers { table: t, all: out }
+  } else {
+    let byte = b.byte_at(at)
+    if byte >= 128 {
+      let i = number_from(b, at, 7)?
+      headers_from(t, b, i.after, out.push(header_at(t, i.n)?))?
+    } else if byte >= 64 || byte < 32 {
+      let i = number_from(b, at, if byte >= 64 { 6 } else { 4 })?
+      let name = if i.n == 0 { word_from(t, b, i.after)? } else { Word { text: header_at(t, i.n)?.name, after: i.after } }
+      let value = word_from(t, b, name.after)?
+      let h = http.Header { name: name.text, value: value.text }
+      let next = if byte >= 64 { fitting(Table { ..t, recent: t.recent.push(h), size: t.size + cost(h) }) } else { t }
+      headers_from(next, b, value.after, out.push(h))?
+    } else {
+      let most = number_from(b, at, 5)?
+      if most.n > 4096 || out != [] { fail BadServer("it changes the size of its table in a wrong way") }
+      headers_from(fitting(Table { ..t, most: most.n }), b, most.after, out)?
+    }
+  }
+}
+
+fn put_word(b: Bytes, s: Str) -> Bytes {
+  let sized = if s.size() < 127 { b.push_bytes(s.size(), 1) } else { put_rest(b.push_bytes(127, 1), s.size() - 127) }
+  sized.push_text(s)
+}
+fn put_rest(b: Bytes, n: Int) -> Bytes { if n < 128 { b.push_bytes(n, 1) } else { put_rest(b.push_bytes(128 + n % 128, 1), n / 128) } }
+
+// Requests say every header in full, and ask everyone on the way not to remember it, since it may be a secret.
+fn put_header(b: Bytes, name: Str, value: Str) -> Bytes { b.push_bytes(16, 1).put_word(name).put_word(value) }
+
+// ---- Frames ----
+
+// `arrived` has bytes that are not used yet, and `ready` the parts that nobody took yet. `id` is the last request, and `open`
+// says that its reply goes on. `window` and `room` are how much data we may still send: in all, and for this request. `block` is
+// the start of headers that go on in the next frame, and `last` whether nothing follows them. `owed` has to be sent.
+struct State {
+  arrived: Bytes, table: Table, ready: List<Part>, id: Int, open: Bool, window: Int, room: Int, first_room: Int,
+  block: Option<Bytes>, last: Bool, taken: Int, owed: Bytes, gone: Option<Int>,
+}
+
+fn new_state() -> State {
+  State {
+    arrived: empty_bytes(), table: new_table(), ready: [], id: -1, open: false, window: 65535, room: 0, first_room: 65535,
+    block: None, last: false, taken: 0, owed: empty_bytes(), gone: None,
+  }
+}
+
+fn max_frame() -> Int { 16384 }
+fn max_head() -> Int { 65536 }
+fn max_window() -> Int { 2147483647 }
+
+fn put_frame(b: Bytes, kind: Int, flags: Int, id: Int, data: Bytes) -> Bytes {
+  b.push_big(data.byte_count(), 3).push_big(kind, 1).push_big(flags, 1).push_big(id, 4).push_all(data)
+}
+
+// What a client says first. The server may send as much as it likes: whoever reads decides when to stop, and until then the
+// connection fills up.
+fn greeting() -> Bytes {
+  let settings = empty_bytes().push_big(2, 2).push_big(0, 4).push_big(4, 2).push_big(max_window(), 4)
+  empty_bytes().push_text("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").put_frame(4, 0, 0, settings).put_frame(8, 0, 0, empty_bytes().push_big(max_window() - 65535, 4))
+}
+
+// Uses all whole frames that have arrived.
+fn took(s: State, more: Bytes) -> State fails Error {
+  let all = s.arrived.push_all(more)
+  took_from(State { ..s, arrived: empty_bytes() }, all, 0)?
+}
+
+fn took_from(s: State, b: Bytes, at: Int) -> State fails Error {
+  let left = b.byte_count() - at
+  let size = if left < 9 { 0 } else { big_at(b, at, 3) }
+  if size > max_frame() { fail BadServer("this is not HTTP/2, or a frame is too long") }
+  if left < 9 + size {
+    State { ..s, arrived: b.copy_bytes(at, b.byte_count()) }
+  } else {
+    let id = bit_and(big_at(b, at + 5, 4), max_window())
+    let next = took_frame(s, b.byte_at(at + 3), b.byte_at(at + 4), id, b.copy_bytes(at + 9, at + 9 + size))?
+    took_from(next, b, at + 9 + size)?
+  }
+}
+
+fn took_frame(s: State, kind: Int, flags: Int, id: Int, data: Bytes) -> State fails Error {
+  let size = data.byte_count()
+  let current = id == s.id && s.open
+  if s.block != None && (kind != 9 || id != s.id) { fail BadServer("its headers do not go on") }
+  match kind {
+    0 => {
+      if !current { fail BadServer("it sent data that nobody asked for") }
+      let ends = bit_and(flags, 1) == 1
+      let inside = without_padding(data, flags, 0)?
+      let ready = if inside.byte_count() > 0 { s.ready.push(Data(inside)) } else { s.ready }
+      // What was taken is given back, long before the server runs out.
+      let taken = s.taken + size
+      let again = taken > 536870912
+      let owed = if again { s.owed.put_frame(8, 0, 0, empty_bytes().push_big(taken, 4)) } else { s.owed }
+      State { ..s, ready: if ends { ready.push(End) } else { ready }, open: !ends, taken: if again { 0 } else { taken }, owed }
+    }
+    1 => {
+      if !current { fail BadServer("it sent headers that nobody asked for") }
+      let block = without_padding(data, flags, if bit_and(flags, 32) > 0 { 5 } else { 0 })?
+      with_block(State { ..s, last: bit_and(flags, 1) == 1 }, block, bit_and(flags, 4) > 0)?
+    }
+    3 => {
+      if size != 4 { fail BadServer("a frame has a wrong size") }
+      if current { fail Stopped(big_at(data, 0, 4)) }
+      s
+    }
+    4 => {
+      if id != 0 || size % 6 != 0 { fail BadServer("its settings are wrong") }
+      if bit_and(flags, 1) == 1 {
+        s
+      } else {
+        // Only the room for a request matters here. The other settings limit what this client never does.
+        let next = for i in 0..size / 6 with s = s {
+          let n = big_at(data, 6 * i + 2, 4)
+          if big_at(data, 6 * i, 2) == 4 { State { ..s, room: s.room + n - s.first_room, first_room: n } } else { s }
+        }
+        if next.first_room > max_window() { fail BadServer("its settings are wrong") }
+        State { ..next, owed: next.owed.put_frame(4, 1, 0, empty_bytes()) }
+      }
+    }
+    5 => fail BadServer("it pushed something that nobody asked for")
+    6 => {
+      if size != 8 { fail BadServer("a frame has a wrong size") }
+      if bit_and(flags, 1) == 1 { s } else { State { ..s, owed: s.owed.put_frame(6, 1, 0, data) } }
+    }
+    7 => {
+      if size < 8 { fail BadServer("a frame has a wrong size") }
+      let code = big_at(data, 4, 4)
+      if s.open && s.id > bit_and(big_at(data, 0, 4), max_window()) { fail GoneAway(code) }
+      State { ..s, gone: Some(code) }
+    }
+    8 => {
+      if size != 4 { fail BadServer("a frame has a wrong size") }
+      let n = bit_and(big_at(data, 0, 4), max_window())
+      if id == 0 { State { ..s, window: s.window + n } } else if current { State { ..s, room: s.room + n } } else { s }
+    }
+    9 => {
+      match s.block {
+        Some(start) => with_block(s, start.push_all(data), bit_and(flags, 4) > 0)?
+        None => fail BadServer("its headers have no start")
+      }
+    }
+    // Others are extensions, which everyone may ignore.
+    _ => s
+  }
+}
+
+// Leaves out `skip` bytes at the start, and the padding if a flag says that there is some.
+fn without_padding(data: Bytes, flags: Int, skip: Int) -> Bytes fails Error {
+  let is_padded = bit_and(flags, 8) > 0
+  if is_padded && data.byte_count() == 0 { fail BadServer("a frame has a wrong size") }
+  let start = skip + (if is_padded { 1 } else { 0 })
+  let end = data.byte_count() - (if is_padded { data.byte_at(0) } else { 0 })
+  if start > end { fail BadServer("a frame has a wrong size") }
+  data.copy_bytes(start, end)
+}
+
+fn with_block(s: State, block: Bytes, is_whole: Bool) -> State fails Error {
+  if block.byte_count() > max_head() { fail BadServer("its headers are too long") }
+  if !is_whole {
+    State { ..s, block: Some(block) }
+  } else {
+    let h = headers_from(s.table, block, 0, [])?
+    // A provisional reply comes before the real one.
+    let real = !http.header(h.all, ":status").or("").starts_with("1")
+    if !real && s.last { fail BadServer("its reply ends before it starts") }
+    let ready = if real { s.ready.push(Head(h.all)) } else { s.ready }
+    State { ..s, table: h.table, block: None, ready: if s.last { ready.push(End) } else { ready }, open: !s.last }
+  }
+}
+
+// The frames that start a request.
+fn request_head(r: http.Request, id: Int) -> Bytes fails Error {
+  let first = empty_bytes().put_header(":method", r.method).put_header(":scheme", if r.url.secure { "https" } else { "http" })
+    .put_header(":authority", http.host_header(r.url)).put_header(":path", r.url.path)
+  let block = for h in r.headers with b = first {
+    if !http.is_safe(h) { fail Broken(http.BadHeader(h.name)) }
+    b.put_header(ascii.lowercase(h.name), h.value)
+  }
+  let size = block.byte_count()
+  let count = (size + max_frame() - 1) / max_frame()
+  for i in 0..count with b = empty_bytes() {
+    let ends = (if i + 1 == count { 4 } else { 0 }) + (if i == 0 && r.body.byte_count() == 0 { 1 } else { 0 })
+    b.put_frame(if i == 0 { 1 } else { 9 }, ends, id, block.copy_bytes(i * max_frame(), least(size, (i + 1) * max_frame())))
+  }
+}
+
+// ---- Using the network ----
+
+pub struct Connection { link: http.Connection, state: State }
+pub struct Received { connection: Connection, part: Part }
+
+// Opens a connection for requests to one place, as `http.connect` does.
+pub fn connect(url: http.Url, roots: List<Bytes>, timeout_ms: Int) -> Connection needs Clock, Files, Net, Random fails Error {
+  let link = http.dial(url, "h2", roots, timeout_ms) catch { e => fail Broken(e) }
+  let speaks = match link.session {
+    Some(s) => s.protocol == "h2"
+    None => true
+  }
+  if !speaks {
+    http.close(link)
+    fail NoHttp2
+  }
+  sent(Connection { link, state: new_state() }, greeting()) catch { e => {
+    Net.close(link.socket)
+    fail e
+  } }
+}
+
+pub fn close(c: Connection) needs Net { http.close(c.link) }
+
+fn sent(c: Connection, data: Bytes) -> Connection needs Net fails Error {
+  Connection { ..c, link: http.send(c.link, data) catch { e => fail Broken(e) } }
+}
+
+// Sends a request. The reply to the one before must have come to its `End`. After a failure, the connection is of no more use.
+pub fn request(c: Connection, r: http.Request, deadline: Int) -> Connection needs Clock, Net fails Error {
+  if c.state.open || c.state.ready != [] { trap("the reply before was not read to its end") }
+  match c.state.gone {
+    Some(code) => fail GoneAway(code)
+    None => ()
+  }
+  let id = c.state.id + 2
+  let next = sent(c, request_head(r, id)?)?
+  send_body(Connection { ..next, state: State { ..next.state, id, open: true, room: next.state.first_room } }, r.body, 0, deadline)?
+}
+
+fn send_body(c: Connection, body: Bytes, at: Int, deadline: Int) -> Connection needs Clock, Net fails Error {
+  let left = body.byte_count() - at
+  if left == 0 {
+    c
+  } else if !c.state.open {
+    // The whole reply is here already, so the server does not want the rest.
+    sent(c, empty_bytes().put_frame(3, 0, c.state.id, empty_bytes().push_big(8, 4)))?
+  } else {
+    let n = least(least(left, 262144), least(c.state.window, c.state.room))
+    if n <= 0 {
+      send_body(heard(c, deadline)?, body, at, deadline)?
+    } else {
+      let frames = for i in 0..(n + max_frame() - 1) / max_frame() with b = empty_bytes() {
+        let end = least(n, (i + 1) * max_frame())
+        b.put_frame(0, if end == left { 1 } else { 0 }, c.state.id, body.copy_bytes(at + i * max_frame(), at + end))
+      }
+      let next = sent(c, frames)?
+      let state = State { ..next.state, window: next.state.window - n, room: next.state.room - n }
+      send_body(Connection { ..next, state }, body, at + n, deadline)?
+    }
+  }
+}
+
+// Waits for something to arrive, and answers what needs an answer.
+fn heard(c: Connection, deadline: Int) -> Connection needs Clock, Net fails Error {
+  let got = http.receive(c.link, deadline) catch { e => fail Broken(e) }
+  if got.data.byte_count() == 0 { fail CutOff }
+  let state = took(c.state, got.data)?
+  let next = Connection { link: got.connection, state: State { ..state, owed: empty_bytes() } }
+  if state.owed.byte_count() == 0 { next } else { sent(next, state.owed)? }
+}
+
+// The next part of the reply. After `End`, the connection can take another request.
+pub fn receive(c: Connection, deadline: Int) -> Received needs Clock, Net fails Error {
+  let ready = c.state.ready
+  if ready == [] {
+    if !c.state.open { trap("there is no reply to wait for") }
+    receive(heard(c, deadline)?, deadline)?
+  } else {
+    let rest = for i in 1..ready.len() with rest = [] { rest.push(ready[i]) }
+    Received { connection: Connection { ..c, state: State { ..c.state, ready: rest } }, part: ready[0] }
+  }
+}

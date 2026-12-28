@@ -1,7 +1,9 @@
 # The web server for the network checks in tests/run.agua. `/secret/` needs a token, and `/damaged/` spoils data. It writes
-# its port to the file it is given, and that of the same with TLS to one with `-tls` after its name. It stops after five
-# minutes.
+# its port to the file it is given, and that of the same with TLS to one with `-tls` after its name. `-grpc` and `-grpcs` are
+# those of the servers in reapi.py. It stops after five minutes.
 import http.server, os, ssl, sys, threading, time
+sys.dont_write_bytecode = True
+import reapi
 
 stored = {}
 
@@ -70,7 +72,10 @@ context.set_alpn_protocols(["http/1.1"])
 # Each connection does its handshake in its own thread, so a client that fails does not stop the server.
 secure.socket = context.wrap_socket(secure.socket, server_side=True, do_handshake_on_connect=False)
 threading.Thread(target=secure.serve_forever, daemon=True).start()
-ports = {"-tls": secure.server_port, "": server.server_port}
+grpc_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+grpc_context.load_cert_chain("tests/tls/server.pem", "tests/tls/server.key")
+grpc_context.set_alpn_protocols(["h2"])
+ports = {"-tls": secure.server_port, "-grpc": reapi.serve(), "-grpcs": reapi.serve(grpc_context), "": server.server_port}
 for name, port in ((sys.argv[1] + end, port) for end, port in ports.items()):
     with open(name + ".new", "w") as f:
         f.write(str(port))

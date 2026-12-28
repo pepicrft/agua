@@ -72,19 +72,47 @@ they compiled in `~/.cache/agua`; set `AGUA_CACHE` to another folder, or to noth
 
 ### Share results between machines
 
-Machines can share passed tests and optimized programs, which are what takes long. Agua speaks the
-[HTTP cache protocol of Struo](https://struo.run/docs/reference/infrastructure/cache), so `struo cache serve` works as the
-server, and Agua itself does not need Struo.
+Machines can share passed tests and optimized programs, which are what takes long. Agua speaks two protocols, both of which
+[Struo](https://struo.run/docs/reference/infrastructure/cache) uses too, and needs nothing installed for them:
+
+- **`http://` and `https://`:** Struo's HTTP cache, so `struo cache serve` works as the server.
+- **`grpc://` and `grpcs://`:** the [Remote Execution API](https://github.com/bazelbuild/remote-apis) of servers for Bazel, such as
+  bazel-remote and NativeLink.
 
 | Variable | Meaning |
 |---|---|
-| `AGUA_REMOTE_CACHE` | The address, such as `http://localhost:8080`. Without it, nothing is shared |
-| `AGUA_REMOTE_CACHE_TOKEN` | Sent as a bearer token, and only to this machine, since there is no TLS yet. If it is set but empty, the cache is not used |
+| `AGUA_REMOTE_CACHE` | The address, such as `http://localhost:8080` or `grpcs://example.com`. Without it, nothing is shared |
+| `AGUA_REMOTE_CACHE_TOKEN` | Sent as a bearer token, with TLS or to this machine. If it is set but empty, the cache is not used |
 | `AGUA_REMOTE_CACHE_READ_ONLY` | `1` uses results without storing any, for jobs that run code nobody has reviewed |
+| `AGUA_REMOTE_HEADERS` | More headers to send, as `name=value,name=value`. They need TLS too |
+| `AGUA_REMOTE_INSTANCE` | The area to use on a server with gRPC, if it has several |
+| `SSL_CERT_FILE` | The authorities to trust for TLS, instead of those of the machine |
 
 `agua test` and `agua build --optimize` say `from the remote cache` when they did not have to work. If the server cannot be
 reached, they work as usual. If it refuses the token, they stop. Whoever can write to the cache decides what everyone else
 gets from it.
+
+### Work on other machines
+
+With `AGUA_REMOTE_EXECUTION`, the same two commands run on the workers of a server with the Remote Execution API, and this
+machine needs no clang:
+
+```sh
+AGUA_REMOTE_EXECUTION=grpcs://example.com AGUA_REMOTE_PLATFORM=OSFamily=linux agua test FILE
+```
+
+| Variable | Meaning |
+|---|---|
+| `AGUA_REMOTE_EXECUTION` | The address, with `grpc://` or `grpcs://` |
+| `AGUA_REMOTE_PLATFORM` | Which worker to ask for, as `name=value,name=value`. The service says which names it knows |
+
+The token, headers and instance are those above. Files go through `AGUA_REMOTE_CACHE`, or through the same server if that is not
+set. Workers need `sh` and clang. For `agua build --optimize`, they must also run the same system as this machine. Work that
+takes longer than 10 minutes is stopped. If something goes wrong, the command fails and does not run here instead.
+
+Sending work only pays off when it takes long: one function compiles faster than a message travels.
+
+The TLS in all of this is written in Agua and **unaudited**. See the [design notes](docs/design.md#how-tls-is-kept-small).
 
 The [language guide](docs/language.md) covers all of the syntax. The [design notes](docs/design.md) explain what Agua
 takes from [Alien](https://github.com/alienlang/alien) and [Blood](https://github.com/anomalyco/blood), and why. The [roadmap](docs/roadmap.md)

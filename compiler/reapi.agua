@@ -1,0 +1,402 @@
+// Shares results through servers for Bazel, and runs work on their machines, by the Remote Execution API over gRPC:
+// https://github.com/bazelbuild/remote-apis/blob/main/build/bazel/remote/execution/v2/remote_execution.proto
+//
+// Numbers of fields are those in that file. An action is a command, the files it reads and the machine it wants. Its digest
+// names its result, so a server that ran one before answers at once.
+
+use grpc
+use hash
+use http
+use protobuf
+
+// `Barred` means that something has to be set right, and `Down` that the server is of no use now.
+enum Trouble { Barred(Str), Down(Str) }
+
+struct Digest { hash: Str, size: Int }
+
+fn digest_of(b: Bytes) -> Digest { Digest { hash: hash.hex(hash.sha256(b)), size: b.byte_count() } }
+fn put_digest(b: Bytes, id: Int, d: Digest) -> Bytes { protobuf.put_data(b, id, protobuf.put_number(protobuf.put_text(empty_bytes(), 1, d.hash), 2, d.size)) }
+
+fn read_fields(b: Bytes) -> List<protobuf.Field> fails Trouble { protobuf.fields(b) catch { _ => fail Down("it sent a damaged message") } }
+
+// The fields of a message inside another. One that is not there has none.
+fn fields_in(fields: List<protobuf.Field>, id: Int) -> List<protobuf.Field> fails Trouble { read_fields(protobuf.data(fields, id).or(empty_bytes()))? }
+
+fn digest_in(fields: List<protobuf.Field>, id: Int) -> Digest fails Trouble {
+  let d = fields_in(fields, id)?
+  Digest { hash: protobuf.text(d, 1), size: protobuf.number(d, 2) }
+}
+
+// ---- Calls ----
+
+fn grpc_message() -> Int { 5000000 }
+
+fn dialed(r: Remote, timeout_ms: Int) -> grpc.Channel needs Clock, Files, Net, Random fails Trouble {
+  grpc.connect(r.url, r.headers, r.roots, grpc_message(), timeout_ms) catch { e => fail Down("${e}") }
+}
+
+fn trouble_of(s: grpc.Status) -> Trouble {
+  if s.code == 7 || s.code == 16 { Barred("the remote server refused this machine; check AGUA_REMOTE_CACHE_TOKEN and AGUA_REMOTE_HEADERS: ${said_by(s)}") } else { Down(said_by(s)) }
+}
+
+fn said_by(s: grpc.Status) -> Str { if s.why == "" { "gRPC status ${s.code}" } else { "gRPC status ${s.code}, ${s.why}" } }
+
+struct Told { channel: grpc.Channel, message: Option<Bytes> }
+
+// Nothing means that the server does not have what the call is about.
+fn told(c: grpc.Channel, method: Str, messages: List<Bytes>) -> Told needs Clock, Net fails Trouble {
+  let r = grpc.ask(c, method, messages, Clock.now_ms() + most_wait()) catch { e => fail Down("${e}") }
+  match r.event {
+    grpc.Message(m) => Told { channel: r.channel, message: Some(m) }
+    grpc.Ended(s) => if s.code == 5 { Told { channel: r.channel, message: None } } else { fail trouble_of(s) }
+  }
+}
+
+fn must_tell(t: Told, what: Str) -> List<protobuf.Field> fails Trouble {
+  match t.message {
+    Some(m) => read_fields(m)?
+    None => fail Down("it does not know ${what}")
+  }
+}
+
+// How long a transfer may take in all. A server that says nothing is given up much sooner.
+fn most_wait() -> Int { 120000 }
+
+fn action_service(name: Str) -> Str { "/build.bazel.remote.execution.v2.${name}" }
+fn put_instance(r: Remote) -> Bytes { if r.instance == "" { empty_bytes() } else { protobuf.put_text(empty_bytes(), 1, r.instance) } }
+fn in_instance(r: Remote, path: Str) -> Str { if r.instance == "" { path } else { "${r.instance}/${path}" } }
+
+// ---- Data ----
+
+struct Gotten { channel: grpc.Channel, data: Option<Bytes> }
+
+// Data of a digest. Nothing means that the server lost it or that it is damaged.
+fn read_blob(c: grpc.Channel, r: Remote, d: Digest) -> Gotten needs Clock, Net fails Trouble {
+  if d.size < 0 || d.size > most_shared() { fail Down("a result is too large") }
+  if d.size == 0 {
+    Gotten { channel: c, data: Some(empty_bytes()) }
+  } else {
+    let ask = protobuf.put_text(empty_bytes(), 1, in_instance(r, "blobs/${d.hash}/${d.size}"))
+    let deadline = Clock.now_ms() + most_wait()
+    let started = grpc.start(c, "/google.bytestream.ByteStream/Read", [ask], deadline) catch { e => fail Down("${e}") }
+    let got = read_rest(started, d.size, empty_bytes(), deadline)?
+    match got.data {
+      Some(b) => if digest_of(b) == d { got } else { Gotten { ..got, data: None } }
+      None => got
+    }
+  }
+}
+
+fn read_rest(c: grpc.Channel, size: Int, out: Bytes, deadline: Int) -> Gotten needs Clock, Net fails Trouble {
+  let r = grpc.next(c, deadline) catch { e => fail Down("${e}") }
+  match r.event {
+    grpc.Message(m) => {
+      let more = out.push_all(protobuf.data(read_fields(m)?, 10).or(empty_bytes()))
+      if more.byte_count() > size { fail Down("it sent more than a result has") }
+      read_rest(r.channel, size, more, deadline)?
+    }
+    grpc.Ended(s) => {
+      match s.code {
+        0 => Gotten { channel: r.channel, data: Some(out) }
+        5 => Gotten { channel: r.channel, data: None }
+        _ => fail trouble_of(s)
+      }
+    }
+  }
+}
+
+// Stores what the server does not have yet.
+fn write_blobs(c: grpc.Channel, r: Remote, blobs: List<Bytes>) -> grpc.Channel needs Clock, Net, Random fails Trouble {
+  let digests = for b in blobs with out = [] { out.push(digest_of(b)) }
+  let ask = for d in digests with m = put_instance(r) { put_digest(m, 2, d) }
+  let t = told(c, action_service("ContentAddressableStorage/FindMissingBlobs"), [ask])?
+  let missing = protobuf.every(must_tell(t, "what it stores")?, 2)
+  let wanted = for m in missing with wanted = map() { wanted.put(protobuf.text(read_fields(m)?, 1), true) }
+  // Small ones go together. Servers may take as little as 64 KB at once.
+  let small = for i in 0..blobs.len() with small = [] { if wanted.has(digests[i].hash) && digests[i].size <= 8192 { small.push(i) } else { small } }
+  let sent = if small == [] { t.channel } else { write_small(t.channel, r, for i in small with out = [] { out.push(blobs[i]) })? }
+  for i in 0..blobs.len() with c = sent {
+    if wanted.has(digests[i].hash) && !small.contains(i) { write_large(c, r, blobs[i], digests[i])? } else { c }
+  }
+}
+
+fn write_small(c: grpc.Channel, r: Remote, blobs: List<Bytes>) -> grpc.Channel needs Clock, Net fails Trouble {
+  let ask = for b in blobs with m = put_instance(r) {
+    protobuf.put_data(m, 2, protobuf.put_data(put_digest(empty_bytes(), 1, digest_of(b)), 2, b))
+  }
+  let t = told(c, action_service("ContentAddressableStorage/BatchUpdateBlobs"), [ask])?
+  for one in protobuf.every(must_tell(t, "how to store data")?, 1) {
+    let status = fields_in(read_fields(one)?, 2)?
+    if protobuf.number(status, 1) != 0 { fail trouble_of(grpc.Status { code: protobuf.number(status, 1), why: visible(protobuf.text(status, 2)) }) }
+  }
+  t.channel
+}
+
+fn write_large(c: grpc.Channel, r: Remote, data: Bytes, d: Digest) -> grpc.Channel needs Clock, Net, Random fails Trouble {
+  let id = hash.hex(Random.bytes(16))
+  let upload = "${id.slice(0, 8)}-${id.slice(8, 12)}-${id.slice(12, 16)}-${id.slice(16, 20)}-${id.slice(20, 32)}"
+  let name = in_instance(r, "uploads/${upload}/blobs/${d.hash}/${d.size}")
+  let step = 1000000
+  let messages = for i in 0..(d.size + step - 1) / step with out = [] {
+    let end = if (i + 1) * step < d.size { (i + 1) * step } else { d.size }
+    let start = if i == 0 { protobuf.put_text(empty_bytes(), 1, name) } else { empty_bytes() }
+    let place = protobuf.put_number(protobuf.put_number(start, 2, i * step), 3, if end == d.size { 1 } else { 0 })
+    out.push(protobuf.put_data(place, 10, data.copy_bytes(i * step, end)))
+  }
+  let t = told(c, "/google.bytestream.ByteStream/Write", messages)?
+  if protobuf.number(must_tell(t, "how to store data")?, 1) != d.size { fail Down("it did not take all of the data") }
+  t.channel
+}
+
+// ---- Results ----
+
+// What an action did. `program` is the file it made, if it did.
+struct Worked { status: Int, output: Bytes, errors: Bytes, program: Option<Bytes> }
+struct Remembered { channel: grpc.Channel, outcome: Option<Worked> }
+
+// Nothing means that some of the data of a result is gone.
+fn outcome_of(c: grpc.Channel, r: Remote, result: List<protobuf.Field>) -> Remembered needs Clock, Net fails Trouble {
+  let file = for f in protobuf.every(result, 2) with file = None {
+    let f = read_fields(f)?
+    if protobuf.text(f, 1) == "program" { Some(f) } else { file }
+  }
+  let output = given_or_read(c, r, result, 5, 6)?
+  let errors = given_or_read(output.channel, r, result, 7, 8)?
+  let program = match file {
+    Some(f) => given_or_read(errors.channel, r, f, 5, 2)?
+    None => Gotten { channel: errors.channel, data: None }
+  }
+  let is_whole = output.data != None && errors.data != None && (file == None || program.data != None)
+  let outcome = Worked { status: protobuf.number(result, 4), output: output.data.or(empty_bytes()), errors: errors.data.or(empty_bytes()), program: program.data }
+  Remembered { channel: program.channel, outcome: if is_whole { Some(outcome) } else { None } }
+}
+
+// Servers may put small data right into a message, at `given`, and always have its digest, at `named`.
+fn given_or_read(c: grpc.Channel, r: Remote, fields: List<protobuf.Field>, given: Int, named: Int) -> Gotten needs Clock, Net fails Trouble {
+  let data = protobuf.data(fields, given).or(empty_bytes())
+  if data.byte_count() > 0 || protobuf.data(fields, named) == None { Gotten { channel: c, data: Some(data) } } else { read_blob(c, r, digest_in(fields, named)?)? }
+}
+
+// The result that the server has for an action, if it went well.
+fn kept_result(c: grpc.Channel, r: Remote, action: Digest) -> Remembered needs Clock, Net fails Trouble {
+  let t = told(c, action_service("ActionCache/GetActionResult"), [protobuf.put_number(put_digest(put_instance(r), 2, action), 3, 1)])?
+  match t.message {
+    None => Remembered { channel: t.channel, outcome: None }
+    Some(m) => {
+      let result = read_fields(m)?
+      if protobuf.number(result, 4) == 0 { outcome_of(t.channel, r, result)? } else { Remembered { channel: t.channel, outcome: None } }
+    }
+  }
+}
+
+// ---- The cache, for what this machine made ----
+
+// Such a result has a name that no real action has, so a worker never takes it for its own.
+fn local_action(key: Str) -> Digest { digest_of(empty_bytes().push_text("agua local 1 ${key}")) }
+
+fn recall_grpc(s: Shared) -> Recalled needs Clock, Console, Files, Net, Random fails Str {
+  recalled_grpc(s) catch {
+    Barred(why) => fail why
+    Down(why) => not_used(why)
+  }
+}
+
+fn recalled_grpc(s: Shared) -> Recalled needs Clock, Files, Net, Random fails Trouble {
+  let kept = kept_result(dialed(s.remote, remote_timeout())?, s.remote, local_action(s.key))?
+  grpc.close(kept.channel)
+  match kept.outcome {
+    Some(o) => {
+      match if s.kind == "stdout" { Some(o.output) } else { o.program } {
+        Some(data) => Hit(data)
+        None => Miss
+      }
+    }
+    None => Miss
+  }
+}
+
+// What went wrong, or nothing.
+fn stored_grpc(s: Shared, data: Bytes) -> Str needs Clock, Files, Net, Random {
+  let problem = store_grpc(s, data) catch {
+    Barred(why) => why
+    Down(why) => why
+  }
+  problem
+}
+
+fn store_grpc(s: Shared, data: Bytes) -> Str needs Clock, Files, Net, Random fails Trouble {
+  let c = write_blobs(dialed(s.remote, remote_timeout())?, s.remote, [data])?
+  let d = digest_of(data)
+  let result = if s.kind == "stdout" { put_digest(empty_bytes(), 6, d) } else {
+    protobuf.put_data(empty_bytes(), 2, protobuf.put_number(put_digest(protobuf.put_text(empty_bytes(), 1, s.kind), 2, d), 4, 1))
+  }
+  let t = told(c, action_service("ActionCache/UpdateActionResult"), [protobuf.put_data(put_digest(put_instance(s.remote), 2, local_action(s.key)), 3, result)])?
+  let _ = must_tell(t, "how to store results")?
+  grpc.close(t.channel)
+  ""
+}
+
+// ---- Execution ----
+
+// `cache` is where the machine that does the work reads and writes files. `platform` says which machine it has to be.
+struct Worker { cache: Remote, server: Remote, platform: List<http.Header> }
+
+// `script` is for `sh`, with the arguments that follow. It finds `program.c` where it runs.
+struct Errand { c: Str, script: Str, args: List<Str>, makes_program: Bool }
+
+struct Action { digest: Digest, blobs: List<Bytes> }
+
+fn most_work() -> Int { 600 } // seconds, which is also the most that Tuist allows
+
+fn action_of(w: Worker, j: Errand) -> Action {
+  let source = empty_bytes().push_text(j.c)
+  let folder = protobuf.put_data(empty_bytes(), 1, put_digest(protobuf.put_text(empty_bytes(), 1, "program.c"), 2, digest_of(source)))
+  let words = for a in ["sh", "-c", j.script] ++ j.args with m = empty_bytes() { protobuf.put_text(m, 1, a) }
+  let path = put_pair(words, 2, "PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+  let command = if j.makes_program { protobuf.put_text(path, 7, "program") } else { path }
+  let named = put_digest(put_digest(empty_bytes(), 1, digest_of(command)), 2, digest_of(folder))
+  let timed = protobuf.put_data(named, 6, protobuf.put_number(empty_bytes(), 1, most_work()))
+  let platform = for p in w.platform with m = empty_bytes() { put_pair(m, 1, p.name, p.value) }
+  let action = if w.platform == [] { timed } else { protobuf.put_data(timed, 10, platform) }
+  Action { digest: digest_of(action), blobs: [folder, command, action, source] }
+}
+
+fn put_pair(b: Bytes, id: Int, name: Str, value: Str) -> Bytes { protobuf.put_data(b, id, protobuf.put_text(protobuf.put_text(empty_bytes(), 1, name), 2, value)) }
+
+// Runs an errand on another machine, unless the server knows the result. It never runs here instead: whoever asked for a worker
+// may not have the tools, and should hear that something is wrong.
+fn run_errand(w: Worker, j: Errand) -> Worked needs Clock, Console, Files, Net, Process, Random fails Str {
+  let outcome = errand_done(w, j) catch {
+    Barred(why) => fail why
+    Down(why) => fail "remote execution failed: ${why}"
+  }
+  outcome
+}
+
+fn errand_done(w: Worker, j: Errand) -> Worked needs Clock, Console, Files, Net, Process, Random fails Trouble {
+  let action = action_of(w, j)
+  let kept = kept_result(dialed(w.cache, remote_timeout())?, w.cache, action.digest)?
+  match kept.outcome {
+    Some(o) => {
+      grpc.close(kept.channel)
+      Console.print_error("from the remote cache")
+      o
+    }
+    None => {
+      grpc.close(write_blobs(kept.channel, w.cache, action.blobs)?)
+      let ask = protobuf.put_number(put_digest(put_instance(w.server), 6, action.digest), 9, 1)
+      let result = worked(w.server, ask, "", 0, Clock.now_ms() + (most_work() + 1200) * 1000)?
+      let read = outcome_of(dialed(w.cache, remote_timeout())?, w.cache, result)?
+      grpc.close(read.channel)
+      match read.outcome {
+        Some(o) => {
+          Console.print_error("ran on a remote worker")
+          o
+        }
+        None => fail Down("the output of the worker is damaged or gone")
+      }
+    }
+  }
+}
+
+// What is known when the server stops talking: the name of the work there, and the answer or why there is none.
+struct Progress { name: Str, answer: Option<Bytes>, status: grpc.Status }
+
+// Starts the work, or listens again to what was started under `name`, and returns its result. Work may run twice, which is safe
+// because it only depends on its files. `failures` counts those in a row that came quickly. Long silence is not one, since the
+// work or the queue may take long.
+fn worked(r: Remote, ask: Bytes, name: Str, failures: Int, deadline: Int) -> List<protobuf.Field> needs Clock, Files, Net, Process, Random fails Trouble {
+  let start = Clock.now_ms()
+  if start > deadline { fail Down("it did not finish in time") }
+  let p = listened(r, ask, name, deadline)
+  match p.answer {
+    Some(answer) => {
+      let response = read_fields(answer)?
+      let status = fields_in(response, 3)?
+      let code = protobuf.number(status, 1)
+      let why = visible("${protobuf.text(status, 2)} ${protobuf.text(response, 5)}".trim())
+      if code == 0 {
+        if protobuf.data(response, 1) == None { fail Down("the work has no result") }
+        fields_in(response, 1)?
+      } else if code == 14 && failures < 4 {
+        again(r, ask, "", failures + 1, deadline)?
+      } else {
+        fail Down(if code == 4 { "the work took longer than ${most_work() / 60} minutes" } else { "the worker could not do it: ${said_by(grpc.Status { code, why })}" })
+      }
+    }
+    None => {
+      let code = p.status.code
+      let was_lost = code == 5 && p.name != ""
+      if code == 8 {
+        // The queue is full, which passes.
+        again(r, ask, p.name, 3, deadline)?
+      } else if !was_lost && ![1, 2, 10, 13, 14].contains(code) {
+        fail trouble_of(p.status)
+      } else if Clock.now_ms() - start > 30000 {
+        worked(r, ask, if was_lost { "" } else { p.name }, 0, deadline)?
+      } else if failures < 4 {
+        again(r, ask, if was_lost { "" } else { p.name }, failures + 1, deadline)?
+      } else {
+        fail trouble_of(p.status)
+      }
+    }
+  }
+}
+
+// Tries again after waiting: 1 second, then 2, 4 and 8.
+fn again(r: Remote, ask: Bytes, name: Str, failures: Int, deadline: Int) -> List<protobuf.Field> needs Clock, Files, Net, Process, Random fails Trouble {
+  let _ = Process.run(["sleep", "${shift_left(1, failures - 1)}"])
+  worked(r, ask, name, failures, deadline)?
+}
+
+fn listened(r: Remote, ask: Bytes, name: Str, deadline: Int) -> Progress needs Clock, Files, Net, Random {
+  let p = listen(r, ask, name, deadline) catch {
+    Barred(why) => Progress { name, answer: None, status: grpc.Status { code: 16, why } }
+    Down(why) => Progress { name, answer: None, status: grpc.Status { code: 14, why } }
+  }
+  p
+}
+
+fn listen(r: Remote, ask: Bytes, name: Str, deadline: Int) -> Progress needs Clock, Files, Net, Random fails Trouble {
+  let c = dialed(r, 60000)?
+  let method = action_service(if name == "" { "Execution/Execute" } else { "Execution/WaitExecution" })
+  let message = if name == "" { ask } else { protobuf.put_text(empty_bytes(), 1, name) }
+  let started = grpc.start(c, method, [message], deadline) catch { e => {
+    Net.close(c.connection.link.socket)
+    fail Down("${e}")
+  } }
+  let p = followed(started, name, deadline)
+  Net.close(c.connection.link.socket)
+  p
+}
+
+// Reads how the work goes until it is done.
+fn followed(c: grpc.Channel, name: Str, deadline: Int) -> Progress needs Clock, Net {
+  let r = grpc.next(c, deadline) catch { e => grpc.Received { channel: c, event: grpc.Ended(grpc.Status { code: 14, why: "${e}" }) } }
+  match r.event {
+    grpc.Ended(s) => Progress { name, answer: None, status: if s.code == 0 { grpc.Status { code: 14, why: "it stopped before the work was done" } } else { s } }
+    grpc.Message(m) => {
+      let update = protobuf.fields(m) catch { _ => [] }
+      let named = protobuf.text(update, 1)
+      let name = if named == "" { name } else { named }
+      let error = protobuf.fields(protobuf.data(update, 4).or(empty_bytes())) catch { _ => [] }
+      let response = protobuf.fields(protobuf.data(update, 5).or(empty_bytes())) catch { _ => [] }
+      if protobuf.number(update, 3) == 0 {
+        followed(r.channel, name, deadline)
+      } else if protobuf.data(update, 5) != None {
+        Progress { name, answer: Some(protobuf.data(response, 2).or(empty_bytes())), status: grpc.Status { code: 0, why: "" } }
+      } else {
+        // The operation is over, so there is nothing to listen to again.
+        let code = protobuf.number(error, 1)
+        Progress { name: "", answer: None, status: grpc.Status { code: if code == 0 { 14 } else { code }, why: visible(protobuf.text(error, 2)) } }
+      }
+    }
+  }
+}
+
+// Text from a server ends up in a terminal, so it keeps only visible ASCII, and not too much of it.
+fn visible(s: Str) -> Str {
+  let n = if s.size() < 500 { s.size() } else { 500 }
+  let out = for i in 0..n with out = empty_bytes() { out.push_bytes(if s.byte(i) < 32 || s.byte(i) > 126 { 32 } else { s.byte(i) }, 1) }
+  out.copy_text(0, n)
+}

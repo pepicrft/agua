@@ -1,0 +1,133 @@
+use ascii
+use http
+
+fn unhex(s: Str) -> Bytes { for i in 0..s.size() / 2 with b = empty_bytes() { b.push_bytes(ascii.number(s.slice(2 * i, 2 * i + 2), 16).or(0), 1) } }
+
+fn shown(all: List<http.Header>) -> Str { for h in all with s = "" { "${s}${h.name}: ${h.value}\n" } }
+
+// Reads several sets of headers in a row, with a table of this size.
+fn read(sets: List<Str>, most: Int) -> List<Str> {
+  let start = Seen { table: Table { ..new_table(), most }, texts: [], sizes: [] }
+  (for s in sets with seen = start { seen_next(seen, unhex(s)) }).texts
+}
+struct Seen { table: Table, texts: List<Str>, sizes: List<Int> }
+fn seen_next(s: Seen, b: Bytes) -> Seen {
+  let next = headers_from(s.table, b, 0, []) catch { e => trap("${e}") }
+  Seen { table: next.table, texts: s.texts.push(shown(next.all)), sizes: s.sizes.push(next.table.size) }
+}
+
+// Appendix C of RFC 7541, whose last two examples have a small table that forgets.
+test "headers match the RFC" {
+  let first = ":method: GET\n:scheme: http\n:path: /\n:authority: www.example.com\n"
+  let last = ":method: GET\n:scheme: https\n:path: /index.html\n:authority: www.example.com\ncustom-key: custom-value\n"
+  let requests = [first, first ++ "cache-control: no-cache\n", last]
+  assert read(["828684410f7777772e6578616d706c652e636f6d", "828684be58086e6f2d6361636865", "828785bf400a637573746f6d2d6b65790c637573746f6d2d76616c7565"], 4096) == requests
+  assert read(["828684418cf1e3c2e5f23a6ba0ab90f4ff", "828684be5886a8eb10649cbf", "828785bf408825a849e95ba97d7f8925a849e95bb8e8b4bf"], 4096) == requests
+  let rest = "cache-control: private\ndate: Mon, 21 Oct 2013 20:13:21 GMT\nlocation: https://www.example.com\n"
+  let cookie = "cache-control: private\ndate: Mon, 21 Oct 2013 20:13:22 GMT\nlocation: https://www.example.com\ncontent-encoding: gzip\nset-cookie: foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1\n"
+  let replies = [":status: 302\n" ++ rest, ":status: 307\n" ++ rest, ":status: 200\n" ++ cookie]
+  assert read(["4803333032580770726976617465611d4d6f6e2c203231204f637420323031332032303a31333a323120474d546e1768747470733a2f2f7777772e6578616d706c652e636f6d", "4803333037c1c0bf", "88c1611d4d6f6e2c203231204f637420323031332032303a31333a323220474d54c05a04677a69707738666f6f3d4153444a4b48514b425a584f5157454f50495541585157454f49553b206d61782d6167653d333630303b2076657273696f6e3d31"], 256) == replies
+  assert read(["488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e082a62d1bff6e919d29ad171863c78f0b97c8e9ae82ae43d3", "4883640effc1c0bf", "88c16196d07abe941054d444a8200595040b8166e084a62d1bffc05a839bd9ab77ad94e7821dd7f2e6c7b335dfdfcd5b3960d5af27087f3672c1ab270fb5291f9587316065c003ed4ee5b1063d5007"], 256) == replies
+}
+
+fn is_refused(hex: Str) -> Bool {
+  let all = headers_from(new_table(), unhex(hex), 0, []) catch { _ => Headers { table: new_table(), all: [http.Header { name: "refused", value: "" }] } }
+  shown(all.all) == "refused: \n"
+}
+
+test "damaged headers are refused" {
+  // Nothing at 0 or after the last one, texts that are cut, numbers without end, a table that is too large or changes late.
+  for bad in ["80", "be", "ff", "ffffffffff01", "00", "000561", "0001", "3fe21f", "8220", "007fffffffffff"] { assert is_refused(bad) }
+  // Huffman: 8 bits left over, bits that are not ones, and the end itself.
+  for bad in ["0081ff00", "00811800", "0084ffffffff00"] { assert is_refused(bad) }
+  assert !is_refused("3fe11f82") && !is_refused("20") && !is_refused("00811f00") && !is_refused("008000")
+}
+
+// ---- Frames ----
+
+fn reply_frames() -> Bytes {
+  let settings = empty_bytes().push_big(4, 2).push_big(10, 4).push_big(3, 2).push_big(100, 4)
+  empty_bytes().put_frame(4, 0, 0, settings).put_frame(8, 0, 0, empty_bytes().push_big(5, 4)).put_frame(8, 0, 1, empty_bytes().push_big(7, 4))
+    .put_frame(1, 4, 1, unhex("0803313033")).put_frame(1, 0, 1, unhex("88")).put_frame(9, 4, 1, unhex("0001610162"))
+    .put_frame(6, 0, 0, unhex("0102030405060708")).put_frame(0, 8, 1, unhex("02616263ffff")).put_frame(99, 255, 7, unhex("00"))
+    .put_frame(0, 0, 1, empty_bytes()).put_frame(1, 45, 1, unhex("0100000000100001630164ff"))
+}
+
+fn waiting() -> State { State { ..new_state(), id: 1, open: true, room: 65535 } }
+
+fn after(b: Bytes, cut: Int) -> State fails Error { took(took(waiting(), b.copy_bytes(0, cut))?, b.copy_bytes(cut, b.byte_count()))? }
+
+fn read_whole(b: Bytes, cut: Int) -> State {
+  let s = after(b, cut) catch { e => State { ..waiting(), ready: [Data(empty_bytes().push_text("${e}"))] } }
+  s
+}
+
+test "a reply reads the same wherever it is cut" {
+  let b = reply_frames()
+  let whole = read_whole(b, 0)
+  assert whole.ready == [
+    Head([http.Header { name: ":status", value: "200" }, http.Header { name: "a", value: "b" }]), Data(unhex("616263")),
+    Head([http.Header { name: "c", value: "d" }]), End,
+  ]
+  assert !whole.open && whole.window == 65540 && whole.room == 17 && whole.first_room == 10 && whole.arrived == empty_bytes()
+  // The settings and the question are answered.
+  assert whole.owed == empty_bytes().put_frame(4, 1, 0, empty_bytes()).put_frame(6, 1, 0, unhex("0102030405060708"))
+  for cut in 1..b.byte_count() {
+    assert read_whole(b, cut) == whole
+    assert read_whole(b.copy_bytes(0, cut), 0).open
+  }
+}
+
+fn refusal(s: State, b: Bytes) -> Str {
+  let why = refused(s, b) catch { e => "${e}" }
+  why
+}
+fn refused(s: State, b: Bytes) -> Str fails Error {
+  let _ = took(s, b)?
+  ""
+}
+
+fn frame(kind: Int, flags: Int, id: Int, hex: Str) -> Bytes { empty_bytes().put_frame(kind, flags, id, unhex(hex)) }
+
+test "frames that are refused" {
+  // The size of a frame alone is enough, as in the first letters of a reply with HTTP/1.1.
+  assert refusal(waiting(), empty_bytes().push_text("HTTP/1.1 400")).starts_with("BadServer(") && refusal(waiting(), unhex("004000000000000001")) == ""
+  for bad in [
+    frame(0, 0, 3, "61"), frame(0, 8, 1, ""), frame(0, 8, 1, "0261"), frame(1, 4, 3, "88"), frame(1, 36, 1, "00000000"), frame(9, 4, 1, "88"),
+    frame(1, 0, 1, "88").push_all(frame(0, 0, 1, "61")), frame(1, 0, 1, "88").push_all(frame(9, 4, 3, "")), frame(1, 5, 1, "0803313030"),
+    frame(3, 0, 1, "00"), frame(4, 0, 0, "00"), frame(4, 0, 1, ""), frame(4, 0, 0, "000480000000"), frame(5, 4, 1, "0000000288"),
+    frame(6, 0, 0, "00"), frame(7, 0, 0, "00"), frame(8, 0, 0, "00"),
+  ] {
+    assert refusal(waiting(), bad).starts_with("BadServer(")
+  }
+  assert refusal(waiting(), frame(3, 0, 1, "00000007")) == "Stopped(7)"
+  assert refusal(waiting(), frame(7, 0, 0, "0000000000000002")) == "GoneAway(2)" && refusal(waiting(), frame(7, 0, 0, "0000000100000002")) == ""
+  // What concerns an earlier request, or one that is over, does not matter.
+  let over = State { ..waiting(), open: false }
+  assert refusal(over, frame(3, 0, 1, "00000000")) == "" && refusal(over, frame(8, 0, 1, "00000001")) == "" && refusal(over, frame(0, 0, 1, "61")) != ""
+  let long = for _ in 0..16384 with b = empty_bytes() { b.push_bytes(0, 1) }
+  let endless = for i in 0..5 with b = empty_bytes() { b.put_frame(if i == 0 { 1 } else { 9 }, 0, 1, long) }
+  assert refusal(waiting(), endless).starts_with("BadServer(")
+}
+
+test "a reply can hold anything" (junk: List<Int>, at: Int) {
+  let b = reply_frames()
+  let n = b.byte_count()
+  let bad = for i in 0..junk.len() with b = b { b.set_bytes(bit_and(at + i * 5, 1023) % n, bit_and(junk[i], 255), 1) }
+  let done = read_whole(bad, bit_and(at, 1023) % n)
+  assert done.ready.len() <= n
+}
+
+test "a request" {
+  let url = http.Url { secure: true, host: "a.b", port: 8, path: "/c" }
+  let long = for _ in 0..20000 with s = "" { s ++ "x" }
+  let r = http.Request { method: "GET", url, headers: [http.Header { name: "X-Long", value: long }], body: empty_bytes() }
+  let b = request_head(r, 5) catch { e => trap("${e}") }
+  // It takes two frames. The first says that no data follows, and the last that no headers do.
+  assert b.copy_bytes(0, 9) == unhex("004000010100000005") && b.byte_at(9 + 16384 + 3) == 9 && b.byte_at(9 + 16384 + 4) == 4
+  let block = b.copy_bytes(9, 9 + 16384).push_all(b.copy_bytes(18 + 16384, b.byte_count()))
+  let all = headers_from(new_table(), block, 0, []) catch { e => trap("${e}") }
+  assert shown(all.all) == ":method: GET\n:scheme: https\n:authority: a.b:8\n:path: /c\nx-long: ${long}\n"
+  let bad = request_head(http.Request { ..r, headers: [http.Header { name: "a", value: "b\nc: d" }] }, 1) catch { _ => empty_bytes() }
+  assert bad == empty_bytes()
+}

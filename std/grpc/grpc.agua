@@ -1,0 +1,159 @@
+// The client side of gRPC over HTTP/2: https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md
+// Messages are bytes, which `protobuf` reads and writes. They are never compressed.
+
+use ascii
+use http
+use http2
+
+pub enum Error {
+  Broken(http2.Error),
+  BadServer(Str),
+  TooLarge(Int), // the limit
+}
+
+// How a call ended: 0 is good, and what the others mean is at https://grpc.io/docs/guides/status-codes. `why` is for people.
+pub struct Status { code: Int, why: Str }
+
+// One call at a time. `headers` go with each of them. `arrived` has the start of a message, and `is_open` says that a call goes on.
+pub struct Channel {
+  connection: http2.Connection, url: http.Url, headers: List<http.Header>, limit: Int, arrived: Bytes, is_open: Bool,
+  is_answered: Bool, status: Option<Status>,
+}
+
+pub enum Event { Message(Bytes), Ended(Status) }
+pub struct Received { channel: Channel, event: Event }
+
+// ---- Messages in a stream of bytes ----
+
+// Each has a byte that says whether it is compressed, and its size in 4 bytes, highest first.
+fn put_message(b: Bytes, m: Bytes) -> Bytes {
+  let size = m.byte_count()
+  for i in 0..4 with b = b.push_bytes(0, 1) { b.push_bytes(bit_and(shift_right(size, 24 - 8 * i), 255), 1) }.push_all(m)
+}
+
+// The size of the first message, or -1 if that has not arrived.
+fn first_size(b: Bytes, limit: Int) -> Int fails Error {
+  if b.byte_count() < 5 {
+    -1
+  } else {
+    if b.byte_at(0) != 0 { fail BadServer("a message is compressed") }
+    let size = for i in 1..5 with n = 0 { n * 256 + b.byte_at(i) }
+    if size > limit { fail TooLarge(limit) }
+    size
+  }
+}
+
+// ---- How a call ends ----
+
+// What headers say about it, if anything. A proxy may answer instead of the server, and knows nothing about gRPC.
+fn status_in(headers: List<http.Header>, is_first: Bool) -> Option<Status> fails Error {
+  let status = http.header(headers, ":status").or("")
+  if is_first && status != "200" {
+    let code = match status {
+      "400" => 13
+      "401" => 16
+      "403" => 7
+      "404" => 12
+      "429" => 14
+      "502" => 14
+      "503" => 14
+      "504" => 14
+      _ => 2
+    }
+    Some(Status { code, why: "HTTP status ${status}" })
+  } else {
+    if is_first && !http.header(headers, "content-type").or("").starts_with("application/grpc") { fail BadServer("this is not gRPC") }
+    match http.header(headers, "grpc-status") {
+      Some(text) => {
+        match ascii.number(text, 10) {
+          Some(code) => Some(Status { code, why: plain(http.header(headers, "grpc-message").or("")) })
+          None => fail BadServer("a call ended with a wrong status")
+        }
+      }
+      None => None
+    }
+  }
+}
+
+// The message for people. It ends up in a terminal, so it keeps only visible ASCII, and not too much of it.
+fn plain(s: Str) -> Str {
+  let out = plain_from(s, 0, empty_bytes())
+  out.copy_text(0, out.byte_count())
+}
+
+fn plain_from(s: Str, i: Int, out: Bytes) -> Bytes {
+  if i >= s.size() || out.byte_count() >= 500 {
+    out
+  } else {
+    // Bytes that are not visible ASCII are sent as `%` and two digits.
+    let coded = if s.byte(i) == 37 && i + 3 <= s.size() { ascii.number(s.slice(i + 1, i + 3), 16) } else { None }
+    let c = coded.or(s.byte(i))
+    plain_from(s, if coded == None { i + 1 } else { i + 3 }, out.push_bytes(if c < 32 || c > 126 { 32 } else { c }, 1))
+  }
+}
+
+// ---- Calls ----
+
+// Opens a connection, as `http.connect` does. No message from the server may be larger than `limit`.
+pub fn connect(url: http.Url, headers: List<http.Header>, roots: List<Bytes>, limit: Int, timeout_ms: Int) -> Channel needs Clock, Files, Net, Random fails Error {
+  let connection = http2.connect(url, roots, timeout_ms) catch { e => fail Broken(e) }
+  Channel { connection, url, headers, limit, arrived: empty_bytes(), is_open: false, is_answered: false, status: None }
+}
+
+pub fn close(c: Channel) needs Net { http2.close(c.connection) }
+
+// Starts a call and sends all its messages. `method` is like `/package.Service/Method`. The caller goes on with `next` until the
+// call has `Ended`, and then the channel can take another one. After a failure, it is of no more use.
+pub fn start(c: Channel, method: Str, messages: List<Bytes>, deadline: Int) -> Channel needs Clock, Net fails Error {
+  let own = [http.Header { name: "content-type", value: "application/grpc" }, http.Header { name: "te", value: "trailers" }]
+  let body = for m in messages with b = empty_bytes() { b.put_message(m) }
+  let request = http.Request { method: "POST", url: http.Url { ..c.url, path: method }, headers: own ++ c.headers, body }
+  let connection = http2.request(c.connection, request, deadline) catch { e => fail Broken(e) }
+  Channel { ..c, connection, arrived: empty_bytes(), is_open: true, is_answered: false, status: None }
+}
+
+// What the server says next.
+pub fn next(c: Channel, deadline: Int) -> Received needs Clock, Net fails Error {
+  let size = first_size(c.arrived, c.limit)?
+  let end = c.arrived.byte_count()
+  if size >= 0 && size <= end - 5 {
+    Received { channel: Channel { ..c, arrived: c.arrived.copy_bytes(5 + size, end) }, event: Message(c.arrived.copy_bytes(5, 5 + size)) }
+  } else if !c.is_open {
+    let status = match c.status {
+      Some(s) => s
+      None => fail BadServer("a call ended without a status")
+    }
+    if end > 0 && status.code == 0 { fail BadServer("a message is cut off") }
+    Received { channel: Channel { ..c, arrived: empty_bytes() }, event: Ended(status) }
+  } else {
+    let got = http2.receive(c.connection, deadline) catch { e => fail Broken(e) }
+    let c = Channel { ..c, connection: got.connection }
+    match got.part {
+      http2.Data(b) => {
+        if !c.is_answered { fail BadServer("it sent data before headers") }
+        // The page that a proxy sends with its status is not a message.
+        next(if c.status == None { Channel { ..c, arrived: c.arrived.push_all(b) } } else { c }, deadline)?
+      }
+      http2.Head(headers) => next(Channel { ..c, is_answered: true, status: status_in(headers, !c.is_answered)? }, deadline)?
+      http2.End => next(Channel { ..c, is_open: false }, deadline)?
+    }
+  }
+}
+
+// A call with one answer. It has `Ended` only if it failed.
+pub fn ask(c: Channel, method: Str, messages: List<Bytes>, deadline: Int) -> Received needs Clock, Net fails Error {
+  let first = next(start(c, method, messages, deadline)?, deadline)?
+  match first.event {
+    Ended(status) => {
+      if status.code == 0 { fail BadServer("it did not answer") }
+      first
+    }
+    Message(_) => {
+      let last = next(first.channel, deadline)?
+      match last.event {
+        Message(_) => fail BadServer("it answered twice")
+        Ended(status) => if status.code == 0 { Received { channel: last.channel, event: first.event } } else { last }
+      }
+    }
+  }
+}

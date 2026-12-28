@@ -1,0 +1,41 @@
+use http
+
+fn h(name: Str, value: Str) -> http.Header { http.Header { name, value } }
+
+// The status in some headers as a number: -1 if there is none, and -2 if they are refused.
+fn code_in(headers: List<http.Header>, is_first: Bool) -> Int {
+  let status = status_in(headers, is_first) catch { _ => Some(Status { code: -2, why: "" }) }
+  match status {
+    Some(s) => s.code
+    None => -1
+  }
+}
+
+test "how a call ends" {
+  let good = [h(":status", "200"), h("content-type", "application/grpc+proto")]
+  assert code_in(good, true) == -1 && code_in(good.push(h("grpc-status", "5")), true) == 5
+  assert code_in([h("grpc-status", "0")], false) == 0 && code_in([], false) == -1
+  assert code_in([h("grpc-status", "x")], false) == -2 && code_in([h("grpc-status", "")], false) == -2
+  assert code_in([h(":status", "200"), h("content-type", "text/html")], true) == -2 && code_in([h(":status", "200")], true) == -2
+  // A proxy answers with a page.
+  assert code_in([h(":status", "401"), h("content-type", "text/html")], true) == 16 && code_in([h(":status", "503")], true) == 14
+}
+
+test "messages for people are safe to show" {
+  assert plain("a%20b%0Ac%1B[31m") == "a b c [31m" && plain("100% %4") == "100% %4" && plain("%zz%41") == "%zzA"
+  let long = for _ in 0..600 with s = "" { s ++ "a" }
+  assert plain(long).size() == 500
+}
+
+fn size_of(b: Bytes, limit: Int) -> Int {
+  let size = first_size(b, limit) catch { _ => -2 }
+  size
+}
+
+test "messages in a stream" {
+  let m = for i in 0..300 with b = empty_bytes() { b.push_bytes(i % 256, 1) }
+  let b = empty_bytes().put_message(m)
+  assert b.copy_bytes(0, 5) == empty_bytes().push_bytes(0, 3).push_bytes(1, 1).push_bytes(44, 1) && b.copy_bytes(5, 305) == m
+  assert size_of(b, 300) == 300 && size_of(b, 299) == -2 && size_of(b.copy_bytes(0, 4), 300) == -1
+  assert size_of(b.set_bytes(0, 1, 1), 300) == -2
+}

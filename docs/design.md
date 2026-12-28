@@ -91,6 +91,28 @@ stored. Data is checked against its hash, but a record of which data belongs to 
 
 Messages contain the paths of files as they were given, so machines only share results for the same relative paths.
 
+## How work runs elsewhere
+
+An action of the Remote Execution API is a command and its files. Agua sends one file, the C of the whole program, and a short
+script that calls clang and, for `agua test`, runs the result. So one round trip does everything, and nothing else can be
+missing on the worker. Its digest is the key: the server knows whether it has done the same before, and this machine asks
+before it sends anything.
+
+What clang makes here depends on this machine's clang, and what a worker makes depends on the worker. The two therefore never
+share a key. `AGUA_REMOTE_PLATFORM` is part of the second, so another kind of worker does the work again.
+
+- **It never runs here instead.** Whoever asked for workers may not have clang, and should hear that something is wrong.
+- **Work may run twice.** If the connection is lost, Agua listens again to the same work, and starts it again if the server lost
+  it. That is safe because it depends on nothing but its files.
+- **A program must fit.** A worker with another system or processor would make a program that does not run here, so the script
+  compares `uname` first. It does not compare the version of the C library.
+- **One function at a time stays here.** A native build of the compiler takes about as long as a few messages to a server.
+
+HTTP/2, Protocol Buffers and gRPC are modules like `http`: pure functions from bytes to what they mean, and a few at the end that
+use the network. There is one request at a time on a connection, and headers are sent without compression. A test cuts a reply at
+every byte, and headers match the examples in RFC 7541. It all works with NativeLink 1.10.3, and the cache also with bazel-remote
+2.6.4, whose HTTP/2 and gRPC come from other projects.
+
 ## How the standard library is linked
 
 The source of the modules is part of the compiler. A module that a file uses is compiled like the rest of the program, one

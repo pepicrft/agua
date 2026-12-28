@@ -180,14 +180,17 @@ fn status(address: Str) -> Int needs Clock, Files, Net, Random fails http.Error 
 | `ascii` | `lower(byte)`, `lowercase(text)`, `same(a, b)` which ignores capitals, `is_letter(byte)`, `is_digit(byte)`, `number(text, base) -> Option<Int>` |
 | `crypt` | `lock(key, nonce, extra, data)` and `unlock(..) -> Option<Bytes>` with ChaCha20-Poly1305; `public_key(secret)` and `agreed(secret, other) -> Option<Bytes>` with X25519; `same(a, b)` for secrets |
 | `dns` | `addresses(host, timeout_ms) -> List<Bytes>`, best one first; `address(text) -> Option<Bytes>` for one like `127.0.0.1` |
+| `grpc` | `connect(url, headers, roots, limit, timeout_ms) -> Channel`, `ask(channel, method, messages, deadline) -> Received` for one answer, `start(channel, method, messages, deadline) -> Channel` and `next(channel, deadline) -> Received` for several, `close(channel)`. An event is a `Message(bytes)` or `Ended(status)` |
 | `hash` | `blake3`, `sha256`, `sha384`, `sha512`, all `(bytes) -> Bytes`; `hmac_sha256(key, data)`, `hex(bytes) -> Str` |
 | `http` | `Url`, `Header`, `Request`, `Reply`; `parse_url(text)`, `header(headers, name) -> Option<Str>`, `fetch(request, limit, timeout_ms) -> Reply`; `connect(url, roots, timeout_ms) -> Connection`, `exchange(connection, request, limit, timeout_ms) -> Answer` and `close(connection)` for several requests on one connection |
+| `http2` | `connect(url, roots, timeout_ms) -> Connection`, `request(connection, request, deadline) -> Connection`, `receive(connection, deadline) -> Received`, `close(connection)`. A part of a reply is a `Head(headers)`, `Data(bytes)` or `End` |
+| `protobuf` | `put_number(bytes, id, n)`, `put_data(bytes, id, data)`, `put_text(bytes, id, text)`; `fields(bytes) -> List<Field>`, then `number(fields, id)`, `data(fields, id) -> Option<Bytes>`, `text(fields, id)` and `every(fields, id) -> List<Bytes>` |
 | `signature` | `is_valid(key, method, data, signature) -> Bool` for RSA and ECDSA |
 | `tls` | `start(socket, host, protocols, roots, timeout_ms) -> Session`, `send(session, data)`, `receive(session, deadline)`, `finish(session)`; `system_roots()` |
 | `x509` | `server_key(chain, roots, host, now) -> signature.Key`, `from_pem(text) -> List<Bytes>` |
 
 `limit` is the most bytes a body may have. A `deadline` is a time as in `Clock`. A
-`Connection` and a `Session` change with every use, so go on with the one that
+`Connection`, a `Channel` and a `Session` change with every use, so go on with the one that
 comes back. `fetch` trusts the authorities that the machine trusts.
 
 **`crypt`, `signature`, `x509` and `tls` are unaudited**: no cryptographer has looked at them. Do not rely on them for secrets

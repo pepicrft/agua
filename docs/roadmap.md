@@ -17,7 +17,7 @@ On Linux, Agua writes x86-64 and ARM64 executables itself, without a C compiler,
 | Executable | x86-64 | ARM64 | x86-64 through clang |
 |---|---|---|---|
 | `hello` | 4,665 bytes | 5,620 bytes | 10,096 bytes |
-| The compiler | 853,451 bytes | 937,300 bytes | 1,080,752 bytes |
+| The compiler | 1,175,288 bytes | 1,284,296 bytes | 1,437,472 bytes |
 
 Small programs against Zig 0.17.1 and Blood 0.0.24 on Linux x86-64. Each language uses its standard library and its
 setting for the smallest executable (`ReleaseSmall`, stripped and without threads, and `--opt z`). Memory is the peak.
@@ -93,14 +93,15 @@ local cache. An edit compiles again only what it touched, and callers only when 
 
 - **Cached checks:** `agua check` takes 12 ms for the compiler and does not use the cache yet. A contract's result can be
   cached too, since the search is deterministic.
-- **Remote cache:** machines share passed tests and optimized builds over HTTP, by the
-  [protocol of Struo](https://struo.run/docs/reference/infrastructure/cache). See the
-  [design notes](design.md#what-machines-share). Next is TLS 1.3, which hosted caches need, then HTTP/2 and gRPC for the
-  Remote Execution API that Tuist and Bazel servers speak. Blood and rustls are the references.
+- **Remote cache:** machines share passed tests and optimized builds, over the HTTP protocol of Struo or the Remote Execution
+  API. See the [design notes](design.md#what-machines-share). TLS needs an audit before anyone should rely on it.
+- **Tuist:** its workers speak the Remote Execution API, but the addresses, the account and the image come from Tuist's own server.
+  Today they have to be given as variables. Next, Agua should ask that server itself, and be tried against the real service.
 - **Units stay on one machine.** Sharing them only pays off once programs are much larger or hashing is much faster. Their keys
   need a cryptographic hash first, because today's digest does not resist someone who looks for collisions.
-- **Remote execution:** a function compiles faster than a network round trip, so only batches of units and searches by
-  `agua test` are worth sending.
+- **Remote execution:** `agua test` and `agua build --optimize` run whole on a worker. See the
+  [design notes](design.md#how-work-runs-elsewhere). A long search could be spread over many workers, one contract each. A function
+  compiles faster than a network round trip, so single ones are not worth sending.
 
 **Done when** two machines share a hosted cache and produce the same bytes.
 

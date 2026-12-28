@@ -1,0 +1,82 @@
+// The binary format of Protocol Buffers: messages are lists of numbered fields. There are no schemas here, so a caller names
+// fields by their numbers in the `.proto` file.
+
+// `Malformed` also covers the groups of the first version, which nobody uses any more.
+pub enum Error { Malformed }
+
+// A field has a number, or data: bytes, a text or a message.
+pub struct Field { id: Int, number: Int, data: Bytes }
+
+// ---- Writing ----
+
+// Leaves out zero, which is what a field that is not there means.
+pub fn put_number(b: Bytes, id: Int, n: Int) -> Bytes { if n == 0 { b } else { b.push_varint(id * 8).push_varint(n) } }
+
+// Writes empty data too, because it counts in a repeated field.
+pub fn put_data(b: Bytes, id: Int, data: Bytes) -> Bytes { b.push_varint(id * 8 + 2).push_varint(data.byte_count()).push_all(data) }
+
+pub fn put_text(b: Bytes, id: Int, text: Str) -> Bytes { b.put_data(id, empty_bytes().push_text(text)) }
+
+// 7 bits in each byte, lowest first. The top bit says that more follow.
+fn push_varint(b: Bytes, n: Int) -> Bytes {
+  if n >= 0 && n < 128 { b.push_bytes(n, 1) } else { push_varint(b.push_bytes(bit_or(bit_and(n, 127), 128), 1), shift_right(n, 7)) }
+}
+
+// ---- Reading ----
+
+pub fn fields(b: Bytes) -> List<Field> fails Error { fields_from(b, 0, [])? }
+
+struct Varint { n: Int, after: Int }
+
+fn varint_at(b: Bytes, at: Int, shift: Int, n: Int) -> Varint fails Error {
+  if at >= b.byte_count() || shift > 63 { fail Malformed }
+  let byte = b.byte_at(at)
+  let more = bit_or(n, shift_left(bit_and(byte, 127), shift))
+  if byte < 128 { Varint { n: more, after: at + 1 } } else { varint_at(b, at + 1, shift + 7, more)? }
+}
+
+fn fields_from(b: Bytes, at: Int, out: List<Field>) -> List<Field> fails Error {
+  if at == b.byte_count() {
+    out
+  } else {
+    let key = varint_at(b, at, 0, 0)?
+    let id = shift_right(key.n, 3)
+    if id < 1 || id > 536870911 { fail Malformed }
+    match bit_and(key.n, 7) {
+      0 => {
+        let v = varint_at(b, key.after, 0, 0)?
+        fields_from(b, v.after, out.push(Field { id, number: v.n, data: empty_bytes() }))?
+      }
+      1 => {
+        if b.byte_count() - key.after < 8 { fail Malformed }
+        fields_from(b, key.after + 8, out.push(Field { id, number: b.number_at(key.after, 8), data: empty_bytes() }))?
+      }
+      2 => {
+        let size = varint_at(b, key.after, 0, 0)?
+        if size.n < 0 || size.n > b.byte_count() - size.after { fail Malformed }
+        let end = size.after + size.n
+        fields_from(b, end, out.push(Field { id, number: 0, data: b.copy_bytes(size.after, end) }))?
+      }
+      5 => {
+        if b.byte_count() - key.after < 4 { fail Malformed }
+        fields_from(b, key.after + 4, out.push(Field { id, number: b.number_at(key.after, 4), data: empty_bytes() }))?
+      }
+      _ => fail Malformed
+    }
+  }
+}
+
+// The last field with a number counts, and one that is not there is 0.
+pub fn number(fields: List<Field>, id: Int) -> Int { for f in fields with n = 0 { if f.id == id { f.number } else { n } } }
+
+pub fn data(fields: List<Field>, id: Int) -> Option<Bytes> {
+  for f in fields with found = None { if f.id == id { Some(f.data) } else { found } }
+}
+
+pub fn text(fields: List<Field>, id: Int) -> Str {
+  let b = data(fields, id).or(empty_bytes())
+  b.copy_text(0, b.byte_count())
+}
+
+// All of a repeated field.
+pub fn every(fields: List<Field>, id: Int) -> List<Bytes> { for f in fields with out = [] { if f.id == id { out.push(f.data) } else { out } } }

@@ -1,5 +1,5 @@
-// Shares results that go through clang with other machines, by the HTTP cache protocol of Struo:
-// https://struo.run/docs/reference/infrastructure/cache#http-cache-layout
+// Shares results that go through clang with other machines. `reapi` does it for servers that speak gRPC, and this file for
+// others, by the HTTP cache protocol of Struo: https://struo.run/docs/reference/infrastructure/cache#http-cache-layout
 //
 //   URL/v1.cas.HASH   some bytes, by their BLAKE3 hash
 //   URL/v1.ac.KEY     a record of what came out of an action, which names such bytes
@@ -10,8 +10,12 @@ use ascii
 use dns
 use hash
 use http
+use tls
+use x509
 
-struct Remote { url: http.Url, headers: List<http.Header>, writes: Bool }
+// `roots` can vouch for a server with TLS. `open` is the connection that the last request left, which only HTTP uses. `instance`
+// is the area to use on a server with gRPC.
+struct Remote { url: http.Url, is_grpc: Bool, instance: Str, headers: List<http.Header>, writes: Bool, roots: List<Bytes>, open: Option<http.Connection> }
 
 // One result in the cache. `kind` is `program` or `stdout`.
 struct Shared { remote: Remote, key: Str, kind: Str }
@@ -23,32 +27,81 @@ fn remote_timeout() -> Int { 5000 }
 fn most_shared() -> Int { 268435456 }
 
 // The cache that the environment names, if any.
-fn remote_cache() -> Option<Remote> needs Console, Process fails Str {
-  let address = Process.variable("AGUA_REMOTE_CACHE").or("")
-  let token = Process.variable("AGUA_REMOTE_CACHE_TOKEN")
-  if address == "" {
+fn remote_cache() -> Option<Remote> needs Console, Files, Process fails Str {
+  if setting("AGUA_REMOTE_CACHE") == "" {
     None
-  } else if token == Some("") {
+  } else if Process.variable("AGUA_REMOTE_CACHE_TOKEN") == Some("") {
     // This is what CI makes of a secret that a job may not see.
     Console.print_error("the remote cache is not used: AGUA_REMOTE_CACHE_TOKEN is empty")
     None
   } else {
-    let url = remote_url(address, token != None)?
-    let headers = match token {
-      Some(t) => [http.Header { name: "Authorization", value: "Bearer ${t}" }]
-      None => []
-    }
-    let read_only = Process.variable("AGUA_REMOTE_CACHE_READ_ONLY").or("")
-    Some(Remote { url, headers, writes: read_only == "" || read_only == "0" })
+    Some(remote_at("AGUA_REMOTE_CACHE")?)
   }
 }
 
-// Without TLS, everyone on the way could read a token.
-fn remote_url(address: Str, has_token: Bool) -> http.Url fails Str {
-  let url = http.parse_url(address) catch { _ => fail "AGUA_REMOTE_CACHE is not an address such as http://localhost:8080" }
-  if url.secure { fail "AGUA_REMOTE_CACHE cannot use https yet, since Agua has no TLS" }
-  if address.find_text("?", 0) != None || address.find_text("#", 0) != None { fail "AGUA_REMOTE_CACHE cannot contain `?` or `#`" }
-  if has_token && !is_this_machine(url.host) { fail "AGUA_REMOTE_CACHE_TOKEN is only sent to this machine, since Agua has no TLS yet" }
+// The machines that the environment names for slow work, if any. They read files from the remote cache, which is the same
+// server if there is no other.
+fn remote_worker() -> Option<Worker> needs Files, Process fails Str {
+  if setting("AGUA_REMOTE_EXECUTION") == "" {
+    None
+  } else {
+    if Process.variable("AGUA_REMOTE_CACHE_TOKEN") == Some("") { fail "remote execution needs a token, but AGUA_REMOTE_CACHE_TOKEN is empty" }
+    let server = remote_at("AGUA_REMOTE_EXECUTION")?
+    let cache = if setting("AGUA_REMOTE_CACHE") == "" { server } else { remote_at("AGUA_REMOTE_CACHE")? }
+    if !server.is_grpc || !cache.is_grpc { fail "remote execution needs a server with gRPC, such as grpcs://example.com, and the same for AGUA_REMOTE_CACHE" }
+    let platform = pairs("AGUA_REMOTE_PLATFORM")?
+    // The protocol wants them in order.
+    let names = sort_strs(for p in platform with out = [] { out.push(p.name) })
+    let sorted = for n in names with out = [] { for p in platform with out = out { if p.name == n && !out.contains(p) { out.push(p) } else { out } } }
+    Some(Worker { cache, server, platform: sorted })
+  }
+}
+
+fn setting(name: Str) -> Str needs Process { Process.variable(name).or("") }
+
+fn remote_at(name: Str) -> Remote needs Files, Process fails Str {
+  let address = setting(name)
+  let token = setting("AGUA_REMOTE_CACHE_TOKEN")
+  let more = pairs("AGUA_REMOTE_HEADERS")?
+  for h in more { if !http.is_safe(h) { fail "AGUA_REMOTE_HEADERS has a header that cannot be sent: ${h.name}" } }
+  let headers = if token == "" { more } else { more.push(http.Header { name: "Authorization", value: "Bearer ${token}" }) }
+  let url = remote_url(name, address, headers != [])?
+  let read_only = setting("AGUA_REMOTE_CACHE_READ_ONLY")
+  let roots = if url.secure { trusted_roots()? } else { [] }
+  Remote { url, is_grpc: address.starts_with("grpc"), instance: setting("AGUA_REMOTE_INSTANCE"), headers, writes: read_only == "" || read_only == "0", roots, open: None }
+}
+
+// Reads `name=value,name=value`.
+fn pairs(variable: Str) -> List<http.Header> needs Process fails Str {
+  let text = setting(variable)
+  for part in if text == "" { [] } else { text.split(",") } with out = [] {
+    let at = part.find_text("=", 0).or(0)
+    // The value may be a secret, so the message leaves it out.
+    if at == 0 { fail "${variable} is not of the form name=value,name=value" }
+    out.push(http.Header { name: part.slice(0, at).trim(), value: part.slice(at + 1, part.size()).trim() })
+  }
+}
+
+// The authorities of this machine, or those in the file that other programs take from the same variable.
+fn trusted_roots() -> List<Bytes> needs Files, Process fails Str {
+  let file = Process.variable("SSL_CERT_FILE").or("")
+  if file == "" {
+    tls.system_roots() catch { _ => fail "this machine has no list of trusted authorities; name one in SSL_CERT_FILE" }
+  } else {
+    let all = x509.from_pem(Files.read(file) catch { e => fail "cannot read SSL_CERT_FILE: ${explain(e)}" })
+    if all == [] { fail "SSL_CERT_FILE has no certificates" }
+    all
+  }
+}
+
+// Without TLS, everyone on the way could read a secret. `name` is the variable that has the address.
+fn remote_url(name: Str, address: Str, has_secret: Bool) -> http.Url fails Str {
+  let is_grpc = address.starts_with("grpc://") || address.starts_with("grpcs://")
+  let plain = if is_grpc { "http${address.slice(4, address.size())}" } else { address }
+  let url = http.parse_url(plain) catch { _ => fail "${name} is not an address such as grpcs://example.com or http://localhost:8080" }
+  if address.find_text("?", 0) != None || address.find_text("#", 0) != None { fail "${name} cannot contain `?` or `#`" }
+  if is_grpc && url.path != "/" { fail "${name} cannot have a path after the server; AGUA_REMOTE_INSTANCE names an area on it" }
+  if has_secret && !url.secure && !is_this_machine(url.host) { fail "AGUA_REMOTE_CACHE_TOKEN and AGUA_REMOTE_HEADERS are only sent with TLS, or to this machine" }
   http.Url { ..url, path: if url.path.ends_with("/") { url.path } else { "${url.path}/" } }
 }
 
@@ -83,9 +136,29 @@ fn hash_in(kind: Str, record: Bytes) -> Option<Str> {
   }
 }
 
-fn ask_remote(r: Remote, method: Str, name: Str, body: Bytes, limit: Int) -> http.Reply needs Clock, Files, Net, Random fails http.Error {
+struct Got { remote: Remote, reply: http.Reply }
+
+// Uses the connection of the last request if it is still good, since starting one takes a while with TLS.
+fn ask_remote(r: Remote, method: Str, name: Str, body: Bytes, limit: Int) -> Got needs Clock, Files, Net, Random fails http.Error {
   let url = http.Url { ..r.url, path: r.url.path ++ name }
-  http.fetch(http.Request { method, url, headers: r.headers, body }, limit, remote_timeout())?
+  let c = match r.open {
+    Some(c) => c
+    None => http.connect(url, r.roots, remote_timeout())?
+  }
+  let answer = http.exchange(c, http.Request { method, url, headers: r.headers, body }, limit, remote_timeout()) catch { e => {
+    Net.close(c.socket)
+    fail e
+  } }
+  let next = Remote { ..r, open: Some(answer.connection) }
+  Got { remote: if answer.reply.reusable { next } else { hung_up(next) }, reply: answer.reply }
+}
+
+fn hung_up(r: Remote) -> Remote needs Net {
+  match r.open {
+    Some(c) => http.close(c)
+    None => ()
+  }
+  Remote { ..r, open: None }
 }
 
 fn not_used(why: Str) -> Recalled needs Console {
@@ -93,68 +166,80 @@ fn not_used(why: Str) -> Recalled needs Console {
   Unknown
 }
 
+struct Looked { remote: Remote, found: Recalled }
+
 // Looks for something stored under a name.
-fn from_remote(r: Remote, name: Str, limit: Int) -> Recalled needs Clock, Console, Files, Net, Random fails Str {
-  let reply = ask_remote(r, "GET", name, empty_bytes(), limit) catch { e => {
+fn from_remote(r: Remote, name: Str, limit: Int) -> Looked needs Clock, Console, Files, Net, Random fails Str {
+  let got = ask_remote(r, "GET", name, empty_bytes(), limit) catch { e => {
     let _ = not_used("${e}")
-    http.Reply { status: 0, headers: [], body: empty_bytes(), reusable: false }
+    Got { remote: Remote { ..r, open: None }, reply: http.Reply { status: 0, headers: [], body: empty_bytes(), reusable: false } }
   } }
-  match reply.status {
+  let found = match got.reply.status {
     0 => Unknown
-    200 => Hit(reply.body)
+    200 => Hit(got.reply.body)
     404 => Miss
     // Working without the cache would hide that something has to be set right.
     401 => fail "the remote cache refused AGUA_REMOTE_CACHE_TOKEN (401)"
     403 => fail "the remote cache refused AGUA_REMOTE_CACHE_TOKEN (403)"
-    _ => not_used("it answered ${reply.status}")
+    _ => not_used("it answered ${got.reply.status}")
   }
+  Looked { remote: got.remote, found }
 }
 
 // What another machine, or this one, made of the same action.
 fn recall(s: Shared) -> Recalled needs Clock, Console, Files, Net, Random fails Str {
-  match from_remote(s.remote, "v1.ac.${s.key}", 1000)? {
-    Hit(record) => {
-      match hash_in(s.kind, record) {
-        Some(name) => {
-          match from_remote(s.remote, "v1.cas.${name}", most_shared())? {
-            Hit(data) => {
-              if hash.hex(hash.blake3(data)) == name {
-                Hit(data)
-              } else {
-                Console.print_error("the remote cache has damaged data, which is replaced")
-                Miss
-              }
-            }
-            other => other
-          }
-        }
-        None => Miss
+  if s.remote.is_grpc { recall_grpc(s)? } else { recall_http(s)? }
+}
+
+fn recall_http(s: Shared) -> Recalled needs Clock, Console, Files, Net, Random fails Str {
+  let first = from_remote(s.remote, "v1.ac.${s.key}", 1000)?
+  let name = match first.found {
+    Hit(record) => hash_in(s.kind, record)
+    _ => None
+  }
+  let last = match name {
+    Some(n) => from_remote(first.remote, "v1.cas.${n}", most_shared())?
+    None => first
+  }
+  let _ = hung_up(last.remote)
+  match last.found {
+    Hit(data) => {
+      if name == None {
+        Miss
+      } else if Some(hash.hex(hash.blake3(data))) == name {
+        Hit(data)
+      } else {
+        Console.print_error("the remote cache has damaged data, which is replaced")
+        Miss
       }
     }
     other => other
   }
 }
 
-// The data goes first, so nobody finds a record of something that is not there. A result that cannot be stored is still good.
+// A result that cannot be stored is still good.
 fn share(s: Shared, data: Bytes) needs Clock, Console, Files, Net, Random {
   if s.remote.writes {
-    let name = hash.hex(hash.blake3(data))
-    let problem = stored(s.remote, "v1.cas.${name}", data)
-    let last = if problem == "" { stored(s.remote, "v1.ac.${s.key}", empty_bytes().push_text(record_of(s.kind, name))) } else { problem }
-    if last != "" { Console.print_error("the remote cache did not take the result: ${last}") }
+    let problem = if s.remote.is_grpc { stored_grpc(s, data) } else { stored_http(s, data) }
+    if problem != "" { Console.print_error("the remote cache did not take the result: ${problem}") }
   }
 }
 
-// What went wrong, or nothing.
-fn stored(r: Remote, name: Str, data: Bytes) -> Str needs Clock, Files, Net, Random {
-  let problem = put_remote(r, name, data) catch { e => "${e}" }
+// What went wrong, or nothing. The data goes first, so nobody finds a record of something that is not there.
+fn stored_http(s: Shared, data: Bytes) -> Str needs Clock, Files, Net, Random {
+  let problem = store_http(s, data) catch { e => "${e}" }
   problem
 }
 
-fn put_remote(r: Remote, name: Str, data: Bytes) -> Str needs Clock, Files, Net, Random fails http.Error {
-  let status = ask_remote(r, "PUT", name, data, 100000)?.status
-  if status >= 200 && status < 300 { "" } else { "it answered ${status}" }
+fn store_http(s: Shared, data: Bytes) -> Str needs Clock, Files, Net, Random fails http.Error {
+  let name = hash.hex(hash.blake3(data))
+  let first = ask_remote(s.remote, "PUT", "v1.cas.${name}", data, 100000)?
+  let last = if is_done(first.reply) { ask_remote(first.remote, "PUT", "v1.ac.${s.key}", empty_bytes().push_text(record_of(s.kind, name)), 100000)? } else { first }
+  let _ = hung_up(last.remote)
+  if is_done(last.reply) { "" } else { "it answered ${last.reply.status}" }
 }
+
+fn is_done(r: http.Reply) -> Bool { r.status >= 200 && r.status < 300 }
 
 test "a record names a hash, and nothing else counts as one" {
   let name = hash.hex(hash.blake3(empty_bytes()))
@@ -172,10 +257,10 @@ test "keys tell apart where one part ends" {
   assert action_key(["ab", "c"]) != action_key(["a", "bc"]) && action_key(["ab"]) != action_key(["ab", ""])
 }
 
-test "a token stays on this machine" {
-  let show = for a in ["http://localhost:1", "http://127.0.0.2/a", "http://[::1]:1/a/", "http://example.com", "http://127.0.0.1.example.com", "http://[::2]"] with out = [] {
-    out.push(remote_url(a, true) catch { _ => http.Url { secure: false, host: "", port: 0, path: "" } }.path)
+test "secrets are not sent in the clear" {
+  let show = for a in ["https://example.com", "http://localhost:1", "http://127.0.0.2/a", "http://[::1]:1/a/", "http://example.com", "http://127.0.0.1.example.com", "http://[::2]", "grpcs://example.com", "grpc://localhost:1", "grpc://example.com", "grpcs://example.com/a"] with out = [] {
+    out.push(remote_url("A", a, true) catch { _ => http.Url { secure: false, host: "", port: 0, path: "" } }.path)
   }
-  assert show == ["/", "/a/", "/a/", "", "", ""]
-  assert (remote_url("http://example.com/a", false) catch { e => trap(e) }).path == "/a/"
+  assert show == ["/", "/", "/a/", "/a/", "", "", "", "/", "/", "", ""]
+  assert (remote_url("A", "http://example.com/a", false) catch { e => trap(e) }).path == "/a/"
 }
