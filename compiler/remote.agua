@@ -1,0 +1,181 @@
+// Shares results that go through clang with other machines, by the HTTP cache protocol of Struo:
+// https://struo.run/docs/reference/infrastructure/cache#http-cache-layout
+//
+//   URL/v1.cas.HASH   some bytes, by their BLAKE3 hash
+//   URL/v1.ac.KEY     a record of what came out of an action, which names such bytes
+//
+// Native builds are not shared: compiling them again is quicker than hashing and fetching them.
+
+use ascii
+use dns
+use hash
+use http
+
+struct Remote { url: http.Url, headers: List<http.Header>, writes: Bool }
+
+// One result in the cache. `kind` is `program` or `stdout`.
+struct Shared { remote: Remote, key: Str, kind: Str }
+
+// `Unknown` means that the cache is of no use now, so nothing is sent to it either.
+enum Recalled { Hit(Bytes), Miss, Unknown }
+
+fn remote_timeout() -> Int { 5000 }
+fn most_shared() -> Int { 268435456 }
+
+// The cache that the environment names, if any.
+fn remote_cache() -> Option<Remote> needs Console, Process fails Str {
+  let address = Process.variable("AGUA_REMOTE_CACHE").or("")
+  let token = Process.variable("AGUA_REMOTE_CACHE_TOKEN")
+  if address == "" {
+    None
+  } else if token == Some("") {
+    // This is what CI makes of a secret that a job may not see.
+    Console.print_error("the remote cache is not used: AGUA_REMOTE_CACHE_TOKEN is empty")
+    None
+  } else {
+    let url = remote_url(address, token != None)?
+    let headers = match token {
+      Some(t) => [http.Header { name: "Authorization", value: "Bearer ${t}" }]
+      None => []
+    }
+    let read_only = Process.variable("AGUA_REMOTE_CACHE_READ_ONLY").or("")
+    Some(Remote { url, headers, writes: read_only == "" || read_only == "0" })
+  }
+}
+
+// Without TLS, everyone on the way could read a token.
+fn remote_url(address: Str, has_token: Bool) -> http.Url fails Str {
+  let url = http.parse_url(address) catch { _ => fail "AGUA_REMOTE_CACHE is not an address such as http://localhost:8080" }
+  if url.secure { fail "AGUA_REMOTE_CACHE cannot use https yet, since Agua has no TLS" }
+  if address.find_text("?", 0) != None || address.find_text("#", 0) != None { fail "AGUA_REMOTE_CACHE cannot contain `?` or `#`" }
+  if has_token && !is_this_machine(url.host) { fail "AGUA_REMOTE_CACHE_TOKEN is only sent to this machine, since Agua has no TLS yet" }
+  http.Url { ..url, path: if url.path.ends_with("/") { url.path } else { "${url.path}/" } }
+}
+
+fn is_this_machine(host: Str) -> Bool {
+  match dns.address(host) {
+    Some(a) => if a.byte_count() == 4 { a.byte_at(0) == 127 } else { a == for i in 0..16 with b = empty_bytes() { b.push_bytes(i / 15, 1) } }
+    None => ascii.same(host, "localhost")
+  }
+}
+
+// Everything that a result depends on makes its key.
+fn action_key(parts: List<Str>) -> Str {
+  hash.hex(hash.blake3(for part in ["agua 1"] ++ parts with b = empty_bytes() { b.push_bytes(part.size(), 8).push_text(part) }))
+}
+
+fn record_start(kind: Str) -> Str { if kind == "stdout" { "{\"exit_code\":0,\"stdout\":\"" } else { "{\"exit_code\":0,\"outputs\":{\"${kind}\":\"" } }
+fn record_end(kind: Str) -> Str { if kind == "stdout" { "\"}" } else { "\"}}" } }
+
+fn record_of(kind: Str, name: Str) -> Str { record_start(kind) ++ name ++ record_end(kind) }
+
+// The hash in a record. Only Agua writes records for its keys, so anything of another form is damaged.
+fn hash_in(kind: Str, record: Bytes) -> Option<Str> {
+  let start = record_start(kind).size()
+  if record.byte_count() != start + 64 + record_end(kind).size() {
+    None
+  } else {
+    let name = for i in start..start + 64 with name = "" {
+      let c = record.byte_at(i)
+      if ascii.is_digit(c) || c >= 97 && c <= 102 { name ++ record.copy_text(i, i + 1) } else { name }
+    }
+    if name.size() == 64 && record == empty_bytes().push_text(record_of(kind, name)) { Some(name) } else { None }
+  }
+}
+
+fn ask_remote(r: Remote, method: Str, name: Str, body: Bytes, limit: Int) -> http.Reply needs Clock, Files, Net, Random fails http.Error {
+  let url = http.Url { ..r.url, path: r.url.path ++ name }
+  http.fetch(http.Request { method, url, headers: r.headers, body }, limit, remote_timeout())?
+}
+
+fn not_used(why: Str) -> Recalled needs Console {
+  Console.print_error("the remote cache is not used: ${why}")
+  Unknown
+}
+
+// Looks for something stored under a name.
+fn from_remote(r: Remote, name: Str, limit: Int) -> Recalled needs Clock, Console, Files, Net, Random fails Str {
+  let reply = ask_remote(r, "GET", name, empty_bytes(), limit) catch { e => {
+    let _ = not_used("${e}")
+    http.Reply { status: 0, headers: [], body: empty_bytes(), reusable: false }
+  } }
+  match reply.status {
+    0 => Unknown
+    200 => Hit(reply.body)
+    404 => Miss
+    // Working without the cache would hide that something has to be set right.
+    401 => fail "the remote cache refused AGUA_REMOTE_CACHE_TOKEN (401)"
+    403 => fail "the remote cache refused AGUA_REMOTE_CACHE_TOKEN (403)"
+    _ => not_used("it answered ${reply.status}")
+  }
+}
+
+// What another machine, or this one, made of the same action.
+fn recall(s: Shared) -> Recalled needs Clock, Console, Files, Net, Random fails Str {
+  match from_remote(s.remote, "v1.ac.${s.key}", 1000)? {
+    Hit(record) => {
+      match hash_in(s.kind, record) {
+        Some(name) => {
+          match from_remote(s.remote, "v1.cas.${name}", most_shared())? {
+            Hit(data) => {
+              if hash.hex(hash.blake3(data)) == name {
+                Hit(data)
+              } else {
+                Console.print_error("the remote cache has damaged data, which is replaced")
+                Miss
+              }
+            }
+            other => other
+          }
+        }
+        None => Miss
+      }
+    }
+    other => other
+  }
+}
+
+// The data goes first, so nobody finds a record of something that is not there. A result that cannot be stored is still good.
+fn share(s: Shared, data: Bytes) needs Clock, Console, Files, Net, Random {
+  if s.remote.writes {
+    let name = hash.hex(hash.blake3(data))
+    let problem = stored(s.remote, "v1.cas.${name}", data)
+    let last = if problem == "" { stored(s.remote, "v1.ac.${s.key}", empty_bytes().push_text(record_of(s.kind, name))) } else { problem }
+    if last != "" { Console.print_error("the remote cache did not take the result: ${last}") }
+  }
+}
+
+// What went wrong, or nothing.
+fn stored(r: Remote, name: Str, data: Bytes) -> Str needs Clock, Files, Net, Random {
+  let problem = put_remote(r, name, data) catch { e => "${e}" }
+  problem
+}
+
+fn put_remote(r: Remote, name: Str, data: Bytes) -> Str needs Clock, Files, Net, Random fails http.Error {
+  let status = ask_remote(r, "PUT", name, data, 100000)?.status
+  if status >= 200 && status < 300 { "" } else { "it answered ${status}" }
+}
+
+test "a record names a hash, and nothing else counts as one" {
+  let name = hash.hex(hash.blake3(empty_bytes()))
+  for kind in ["stdout", "program"] {
+    let record = empty_bytes().push_text(record_of(kind, name))
+    assert hash_in(kind, record) == Some(name)
+    for i in 0..record.byte_count() { assert hash_in(kind, record.set_bytes(i, 0, 1)) == None }
+    assert hash_in(kind, record.push_text(" ")) == None && hash_in(kind, empty_bytes()) == None
+  }
+  assert record_of("stdout", "x") == "{\"exit_code\":0,\"stdout\":\"x\"}"
+  assert record_of("program", "x") == "{\"exit_code\":0,\"outputs\":{\"program\":\"x\"}}"
+}
+
+test "keys tell apart where one part ends" {
+  assert action_key(["ab", "c"]) != action_key(["a", "bc"]) && action_key(["ab"]) != action_key(["ab", ""])
+}
+
+test "a token stays on this machine" {
+  let show = for a in ["http://localhost:1", "http://127.0.0.2/a", "http://[::1]:1/a/", "http://example.com", "http://127.0.0.1.example.com", "http://[::2]"] with out = [] {
+    out.push(remote_url(a, true) catch { _ => http.Url { secure: false, host: "", port: 0, path: "" } }.path)
+  }
+  assert show == ["/", "/a/", "/a/", "", "", ""]
+  assert (remote_url("http://example.com/a", false) catch { e => trap(e) }).path == "/a/"
+}

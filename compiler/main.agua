@@ -23,7 +23,7 @@ fn usage() -> Str {
 // A release writes its number into this file before it builds.
 fn version() -> Str { embed "version.txt" }
 
-fn main() needs Console, Files, Process {
+fn main() needs Clock, Console, Files, Net, Process, Random {
   let status = command(Process.args()) catch { message => {
     Console.print_error(message)
     2
@@ -31,7 +31,7 @@ fn main() needs Console, Files, Process {
   Process.exit(status)
 }
 
-fn command(given: List<Str>) -> Int needs Console, Files, Process fails Str {
+fn command(given: List<Str>) -> Int needs Clock, Console, Files, Net, Process, Random fails Str {
   let building = given.get(0) == Some("build")
   let optimize = building && given.contains("--optimize")
   let asked = if building { given.split_at("--target") } else { [given] }
@@ -64,9 +64,9 @@ fn command(given: List<Str>) -> Int needs Console, Files, Process fails Str {
   } else if verb == "prove" && args.len() == 2 {
     prove(file)?
   } else if verb == "test" && args.len() == 2 {
-    execute(to_c(file, true)?, ["500"])?
+    run_tests(file, "500")?
   } else if verb == "test" && args.len() == 4 && args[2] == "--runs" && args[3].parse_int().or(0) > 0 {
-    execute(to_c(file, true)?, [args[3]])?
+    run_tests(file, args[3])?
   } else if verb == "build" && args.len() == 2 {
     build(file, without_extension(file), if optimize { None } else { Some(target) })?
   } else if verb == "build" && args.len() == 4 && args[2] == "-o" {
@@ -325,19 +325,93 @@ fn clang(c: Str, flags: List<Str>, folder: Str, out: Str) needs Files, Process f
 }
 
 // Without a target, clang optimizes the program for this machine.
-fn build(file: Str, out: Str, target: Option<Str>) -> Int needs Files, Process fails Str {
+fn build(file: Str, out: Str, target: Option<Str>) -> Int needs Clock, Console, Files, Net, Process, Random fails Str {
   if out == file { fail "the output would overwrite ${file}; choose another name with -o" }
   let direct = target.or("")
   if native_targets().contains(direct) {
     write_native(file, out, direct)?
   } else {
     let c = to_c(file, false)?
-    let folder = Process.temp_dir()
-    let result = built(c, small("-O2"), folder, out)
-    Files.remove(folder) catch { _ => () }
-    if result != "" { fail result }
+    let flags = small("-O2")
+    let shared = shared_result("program", c, flags)?
+    match recalled(shared)? {
+      Hit(program) => Files.write_program(out, program) catch { e => fail "cannot write ${out}: ${explain(e)}" }
+      other => {
+        let folder = Process.temp_dir()
+        let result = built(c, flags, folder, out)
+        Files.remove(folder) catch { _ => () }
+        if result != "" { fail result }
+        if other == Miss { share(must(shared), Files.read_bytes(out) catch { e => fail explain(e) }) }
+      }
+    }
   }
   0
+}
+
+// ---- Sharing what went through clang ----
+
+// Where the result belongs in the remote cache, if there is one. The C has everything in it that comes from the program and
+// from Agua. The rest is what clang makes of it: `how` with the flags and arguments, and the tools on this machine.
+fn shared_result(kind: Str, c: Str, how: List<Str>) -> Option<Shared> needs Console, Files, Process fails Str {
+  match remote_cache()? {
+    None => None
+    Some(remote) => {
+      let folder = Process.temp_dir()
+      let file = "${folder}/tools"
+      let ask = "{ clang --version | head -n 2; ld -v 2>&1 | head -n 1; uname -sm; echo \"\$MACOSX_DEPLOYMENT_TARGET\"; } >\"\$0\" 2>/dev/null"
+      let _ = Process.run(["sh", "-c", ask, file])
+      let tools = Files.read(file) catch { _ => "" }
+      Files.remove(file) catch { _ => () }
+      Files.remove(folder) catch { _ => () }
+      Some(Shared { remote, key: action_key([kind, tools, "${how}", c]), kind })
+    }
+  }
+}
+
+fn recalled(shared: Option<Shared>) -> Recalled needs Clock, Console, Files, Net, Random fails Str {
+  match shared {
+    Some(s) => {
+      let found = recall(s)?
+      match found {
+        Hit(_) => Console.print_error("from the remote cache")
+        _ => ()
+      }
+      found
+    }
+    None => Unknown
+  }
+}
+
+// Tests see nothing of the outside world and always run alike, so passing once is enough.
+fn run_tests(file: Str, runs: Str) -> Int needs Clock, Console, Files, Net, Process, Random fails Str {
+  let c = to_c(file, true)?
+  let shared = shared_result("stdout", c, ["-O1", runs])?
+  match recalled(shared)? {
+    Hit(output) => {
+      print_all(output)
+      0
+    }
+    Unknown => execute(c, [runs])?
+    Miss => {
+      let folder = Process.temp_dir()
+      let exe = "${folder}/program"
+      let file = "${folder}/output"
+      let problem = built(c, ["-O1"], folder, exe)
+      let status = if problem == "" { Process.run(["sh", "-c", "\"\$0\" \"\$1\" >\"\$2\"", exe, runs, file]) } else { 0 }
+      let output = Files.read_bytes(file) catch { _ => empty_bytes() }
+      for path in [exe, file, folder] { Files.remove(path) catch { _ => () } }
+      if problem != "" { fail problem }
+      print_all(output)
+      if status == 0 { share(must(shared), output) }
+      status
+    }
+  }
+}
+
+// Ends in a new line already, which `print` adds.
+fn print_all(output: Bytes) needs Console {
+  let size = output.byte_count()
+  if size > 0 { Console.print(output.copy_text(0, if output.byte_at(size - 1) == 10 { size - 1 } else { size })) }
 }
 
 // The error message, or nothing.

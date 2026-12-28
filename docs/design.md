@@ -75,6 +75,22 @@ all of them together, so a cached build writes the same bytes as one from scratc
 program and target, and one with the finished program, in `~/.cache/agua` or the folder in `AGUA_CACHE`. `AGUA_CACHE=`
 turns the cache off.
 
+## What machines share
+
+Only what goes through clang is worth a trip over the network. On the machine in the [roadmap](roadmap.md), the compiler
+builds natively in 55 ms, and hashing what a remote cache would need for it takes about as long. Its tests take 1.1 s and
+0.1 s from the cache, and an optimized build takes 8.5 s and 0.2 s from the cache, with a server on the same machine.
+
+The key is a BLAKE3 hash of the C that clang would get, the flags, the versions of clang and the linker, and the kind of
+machine. The C has everything in it that the program and Agua decide, so there is no list of inputs that could miss one. A new
+Agua that writes the same C finds the old results. What the key leaves out is the system's C library, so machines that share
+a cache should run the same system.
+
+A passed test counts for every machine because tests are pure and their search always takes the same path. Failures are never
+stored. Data is checked against its hash, but a record of which data belongs to a key is not, so writers must be trusted.
+
+Messages contain the paths of files as they were given, so machines only share results for the same relative paths.
+
 ## How the standard library is linked
 
 The source of the modules is part of the compiler. A module that a file uses is compiled like the rest of the program, one

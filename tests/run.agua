@@ -235,10 +235,53 @@ fn network(under: Under) -> Int needs Console, Files, Process fails FileError {
       let built = agua(under, ["build", "tests/net.agua", "-o", "${folder}/program"] ++ how)?
       let ran = if built.status == 0 { agua(Under { ..under, agua: "${folder}/program" }, [port])? } else { built }
       failed + verdict("talks HTTP to a server${if how == [] { "" } else { ", through clang" }}", ran == Ran { status: 0, output: expected }, ran)
-    }
+    } + remote(under, "http://localhost:${port}")?
   }
   let _ = Process.run(["sh", "-c", "kill \$(cat \"\$0/server\")", folder])
   failed
+}
+
+struct Sharing { name: Str, at: Str, args: List<Str>, status: Int, says: Str }
+
+// Every run after the first finds what earlier ones left at the same address.
+fn remote(under: Under, server: Str) -> Int needs Console, Files, Process fails FileError {
+  let good = "${under.folder}/good.agua"
+  let bad = "${under.folder}/bad.agua"
+  Files.write(good, "fn f(n: Int) -> Int ensures result == n { n }\nfn main() needs Console { Console.print(\"\${f(1)}\") }")?
+  Files.write(bad, "fn f(n: Int) -> Int ensures result > 3 { n }")?
+  let passed = "ok    f: held for 500 inputs\n\n1 passed, 0 failed\n"
+  let again = ["test", good]
+  let read_only = "AGUA_REMOTE_CACHE_READ_ONLY=1"
+  let all = [
+    Sharing { name: "nothing is shared yet", at: "/a", args: [read_only, under.agua] ++ again, status: 0, says: passed },
+    Sharing { name: "a reader left nothing", at: "/a/", args: [under.agua] ++ again, status: 0, says: passed },
+    Sharing { name: "a passed test is shared", at: "/a", args: [read_only, under.agua] ++ again, status: 0, says: "from the remote cache\n${passed}" },
+    Sharing { name: "other arguments are another test", at: "/a", args: [under.agua] ++ again ++ ["--runs", "7"], status: 0, says: "ok    f: held for 7 inputs\n\n1 passed, 0 failed\n" },
+    Sharing { name: "a failed test fails", at: "/a", args: [under.agua, "test", bad], status: 1, says: "FAIL  f\n" },
+    Sharing { name: "a failed test is not shared", at: "/a", args: [under.agua, "test", bad], status: 1, says: "FAIL  f\n" },
+    Sharing { name: "a test is shared before its data is damaged", at: "/damaged", args: [under.agua] ++ again, status: 0, says: passed },
+    Sharing { name: "damaged data is not used", at: "/damaged", args: [under.agua] ++ again, status: 0, says: "the remote cache has damaged data, which is replaced\n${passed}" },
+    Sharing { name: "a refusal is an error", at: "/secret", args: ["AGUA_REMOTE_CACHE_TOKEN=x", under.agua] ++ again, status: 2, says: "the remote cache refused" },
+    Sharing { name: "a hidden token turns the cache off", at: "/secret", args: ["AGUA_REMOTE_CACHE_TOKEN=", under.agua] ++ again, status: 0, says: "the remote cache is not used: " },
+    Sharing { name: "a token is sent", at: "/secret", args: ["AGUA_REMOTE_CACHE_TOKEN=sesame", under.agua] ++ again, status: 0, says: passed },
+    Sharing { name: "a token opens the cache", at: "/secret", args: ["AGUA_REMOTE_CACHE_TOKEN=sesame", under.agua] ++ again, status: 0, says: "from the remote cache\n${passed}" },
+  ]
+  let through = Under { ..under, agua: "env" }
+  let failed = for s in all with failed = 0 {
+    let ran = agua(through, ["AGUA_REMOTE_CACHE=${server}${s.at}"] ++ s.args)?
+    failed + verdict("remote cache: ${s.name}", ran.status == s.status && ran.output.starts_with(s.says), ran)
+  }
+  let alone = agua(through, ["AGUA_REMOTE_CACHE=http://127.0.0.1:1", under.agua] ++ again)?
+  let lost = verdict("remote cache: work goes on without it", alone.status == 0 && has_text(alone.output, passed), alone)
+  // Two machines have to end up with the same program.
+  let one = "${under.folder}/shared-1"
+  let two = "${under.folder}/shared-2"
+  let build = ["AGUA_REMOTE_CACHE=${server}/a", under.agua, "build", good, "--optimize", "-o"]
+  let first = agua(through, build ++ [one])?
+  let second = agua(through, build ++ [two])?
+  let same = first == Ran { status: 0, output: "" } && second == Ran { status: 0, output: "from the remote cache\n" }
+    && Process.run(["cmp", "-s", one, two]) == 0 && agua(Under { ..under, agua: two }, [])?.output == "1\n"
+  failed + lost + verdict("remote cache: an optimized program is shared", same, second)
 }
 
 // A program contains only what it reaches of the modules it uses.

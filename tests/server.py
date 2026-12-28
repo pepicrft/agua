@@ -1,4 +1,5 @@
-# The web server for tests/net.agua. It writes its port to the file it is given, and stops after a minute.
+# The web server for the network checks in tests/run.agua. `/secret/` needs a token, and `/damaged/` spoils data. It writes
+# its port to the file it is given, and stops after five minutes.
 import http.server, os, sys, threading, time
 
 stored = {}
@@ -13,13 +14,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
 
+    def refused(self):
+        return self.path.startswith("/secret/") and self.headers["Authorization"] != "Bearer sesame"
+
     def do_PUT(self):
-        stored[self.path] = self.rfile.read(int(self.headers["Content-Length"]))
-        self.answer(201)
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.refused():
+            self.answer(401)
+        else:
+            stored[self.path] = body
+            self.answer(201)
 
     def do_GET(self):
-        if self.path in stored:
-            self.answer(200, stored[self.path])
+        if self.refused():
+            self.answer(401)
+        elif self.path in stored:
+            spoiled = self.path.startswith("/damaged/v1.cas.")
+            self.answer(200, stored[self.path][:-1] + b"?" if spoiled else stored[self.path])
         elif self.path == "/chunked":
             self.send_response(200)
             self.send_header("Transfer-Encoding", "chunked")
@@ -50,7 +61,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-threading.Timer(60, lambda: os._exit(0)).start()
+threading.Timer(300, lambda: os._exit(0)).start()
 with open(sys.argv[1] + ".new", "w") as f:
     f.write(str(server.server_port))
 os.rename(sys.argv[1] + ".new", sys.argv[1])

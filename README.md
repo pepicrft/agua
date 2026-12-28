@@ -70,6 +70,22 @@ macOS. To build Agua itself, see [below](#work-on-the-compiler).
 `FILE` is one `.agua` file, or a folder whose `.agua` files make up one program. Native builds use all cores and keep what
 they compiled in `~/.cache/agua`; set `AGUA_CACHE` to another folder, or to nothing to turn this off.
 
+### Share results between machines
+
+Machines can share passed tests and optimized programs, which are what takes long. Agua speaks the
+[HTTP cache protocol of Struo](https://struo.run/docs/reference/infrastructure/cache), so `struo cache serve` works as the
+server, and Agua itself does not need Struo.
+
+| Variable | Meaning |
+|---|---|
+| `AGUA_REMOTE_CACHE` | The address, such as `http://localhost:8080`. Without it, nothing is shared |
+| `AGUA_REMOTE_CACHE_TOKEN` | Sent as a bearer token, and only to this machine, since there is no TLS yet. If it is set but empty, the cache is not used |
+| `AGUA_REMOTE_CACHE_READ_ONLY` | `1` uses results without storing any, for jobs that run code nobody has reviewed |
+
+`agua test` and `agua build --optimize` say `from the remote cache` when they did not have to work. If the server cannot be
+reached, they work as usual. If it refuses the token, they stop. Whoever can write to the cache decides what everyone else
+gets from it.
+
 The [language guide](docs/language.md) covers all of the syntax. The [design notes](docs/design.md) explain what Agua
 takes from [Alien](https://github.com/alienlang/alien) and [Blood](https://github.com/anomalyco/blood), and why. The [roadmap](docs/roadmap.md)
 covers WebAssembly, the web, mobile and packages. [Hot reloading](docs/reloading.md) says how `agua dev` works, and
