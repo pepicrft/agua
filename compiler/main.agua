@@ -358,13 +358,13 @@ fn write_out(out: Str, program: Bytes) needs Files fails Str { Files.write_progr
 // ---- Work on other machines ----
 
 // The first argument is the kind of machine the program has to run on, or nothing if any will do. The numbers are statuses
-// that no test ends with.
+// that no test ends with. On macOS, a program has an ID that depends on whether the path after `-o` is a full one, as it is here.
 fn compile_away() -> Str {
   [
     "command -v clang >/dev/null || exit 125",
     "test -z \"\$0\" || test \"\$(uname -sm)\" = \"\$0\" || { uname -sm >&2; exit 124; }",
     "runs=\$1; shift",
-    "clang -std=gnu11 -w \"\$@\" program.c -o program || exit 123",
+    "clang -std=gnu11 -w \"\$@\" program.c -o \"\$PWD/program\" || exit 123",
     "test -z \"\$runs\" || exec ./program \"\$runs\"",
   ].join("\n")
 }
