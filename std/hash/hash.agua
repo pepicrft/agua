@@ -1,0 +1,144 @@
+// BLAKE3, after its reference implementation. It names content in caches: nobody can make two contents with the same hash.
+//
+// The input is cut into chunks of 1024 bytes, which are the leaves of a binary tree. A hash is 32 bytes.
+
+pub fn blake3(data: Bytes) -> Bytes
+  ensures result.byte_count() == 32
+{
+  subtree(data, 0, data.byte_count(), 8)
+}
+
+// The hash of a part that starts with a whole chunk. `flags` is 8 at the root of the tree and 0 elsewhere.
+fn subtree(data: Bytes, from: Int, to: Int, flags: Int) -> Bytes {
+  if to - from <= 1024 {
+    chunk(data, from, to, from / 1024, 1, first_words(), flags)
+  } else {
+    let middle = from + left_size(to - from, 1024)
+    let both = subtree(data, from, middle, 0).push_all(subtree(data, middle, to, 0))
+    compress(first_words(), both, 0, 0, 64, 4 + flags)
+  }
+}
+
+// The left side is as large as it can be: a power of two that leaves something for the right side.
+fn left_size(n: Int, size: Int) -> Int
+  requires size > 0 && size < n
+  ensures result < n
+{
+  if size * 2 < n { left_size(n, size * 2) } else { size }
+}
+
+// `start` is 1 for the first block of a chunk and 0 after that.
+fn chunk(data: Bytes, at: Int, to: Int, number: Int, start: Int, words: Bytes, flags: Int) -> Bytes {
+  if to - at > 64 {
+    chunk(data, at + 64, to, number, 0, compress(words, data, at, number, 64, start), flags)
+  } else {
+    let last = for _ in to - at..64 with b = data.copy_bytes(at, to) { b.push_bytes(0, 1) }
+    compress(words, last, 0, number, to - at, start + 2 + flags)
+  }
+}
+
+fn first_words() -> Bytes {
+  let words = [1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225]
+  for w in words with b = empty_bytes() { b.push_bytes(w, 4) }
+}
+
+// Mixes the 64 bytes at `at` into eight words.
+fn compress(words: Bytes, block: Bytes, at: Int, number: Int, size: Int, flags: Int) -> Bytes {
+  // Which word of the block each step of the seven rounds takes, as letters.
+  let order = "ABCDEFGHIJKLMNOPCGDKHAENBLMFJOPIDEKMNCHOGFJALPIBKHMJODNPEALCFIBGMNJLPKOIHCFDABGEJOLFIMPBNDAKCGEHLPFABJIGOKCMDEHN"
+  mixed(
+    block, at, order, 0,
+    words.number_at(0, 4), words.number_at(4, 4), words.number_at(8, 4), words.number_at(12, 4),
+    words.number_at(16, 4), words.number_at(20, 4), words.number_at(24, 4), words.number_at(28, 4),
+    1779033703, 3144134277, 1013904242, 2773480762,
+    bit_and(number, 4294967295), shift_right(number, 32), size, flags,
+  )
+}
+
+// The state is a square of 32-bit words. Each round mixes its four columns, then its four diagonals.
+fn mixed(
+  block: Bytes, at: Int, order: Str, r: Int, a0: Int, a1: Int, a2: Int, a3: Int, b0: Int, b1: Int, b2: Int, b3: Int,
+  c0: Int, c1: Int, c2: Int, c3: Int, d0: Int, d1: Int, d2: Int, d3: Int,
+) -> Bytes {
+  let a0 = bit_and(a0 + b0 + block.number_at(at + 4 * (order.byte(r + 0) - 65), 4), 4294967295)
+  let d0 = turned(bit_xor(d0, a0), 16)
+  let c0 = bit_and(c0 + d0, 4294967295)
+  let b0 = turned(bit_xor(b0, c0), 12)
+  let a0 = bit_and(a0 + b0 + block.number_at(at + 4 * (order.byte(r + 1) - 65), 4), 4294967295)
+  let d0 = turned(bit_xor(d0, a0), 8)
+  let c0 = bit_and(c0 + d0, 4294967295)
+  let b0 = turned(bit_xor(b0, c0), 7)
+  let a1 = bit_and(a1 + b1 + block.number_at(at + 4 * (order.byte(r + 2) - 65), 4), 4294967295)
+  let d1 = turned(bit_xor(d1, a1), 16)
+  let c1 = bit_and(c1 + d1, 4294967295)
+  let b1 = turned(bit_xor(b1, c1), 12)
+  let a1 = bit_and(a1 + b1 + block.number_at(at + 4 * (order.byte(r + 3) - 65), 4), 4294967295)
+  let d1 = turned(bit_xor(d1, a1), 8)
+  let c1 = bit_and(c1 + d1, 4294967295)
+  let b1 = turned(bit_xor(b1, c1), 7)
+  let a2 = bit_and(a2 + b2 + block.number_at(at + 4 * (order.byte(r + 4) - 65), 4), 4294967295)
+  let d2 = turned(bit_xor(d2, a2), 16)
+  let c2 = bit_and(c2 + d2, 4294967295)
+  let b2 = turned(bit_xor(b2, c2), 12)
+  let a2 = bit_and(a2 + b2 + block.number_at(at + 4 * (order.byte(r + 5) - 65), 4), 4294967295)
+  let d2 = turned(bit_xor(d2, a2), 8)
+  let c2 = bit_and(c2 + d2, 4294967295)
+  let b2 = turned(bit_xor(b2, c2), 7)
+  let a3 = bit_and(a3 + b3 + block.number_at(at + 4 * (order.byte(r + 6) - 65), 4), 4294967295)
+  let d3 = turned(bit_xor(d3, a3), 16)
+  let c3 = bit_and(c3 + d3, 4294967295)
+  let b3 = turned(bit_xor(b3, c3), 12)
+  let a3 = bit_and(a3 + b3 + block.number_at(at + 4 * (order.byte(r + 7) - 65), 4), 4294967295)
+  let d3 = turned(bit_xor(d3, a3), 8)
+  let c3 = bit_and(c3 + d3, 4294967295)
+  let b3 = turned(bit_xor(b3, c3), 7)
+  let a0 = bit_and(a0 + b1 + block.number_at(at + 4 * (order.byte(r + 8) - 65), 4), 4294967295)
+  let d3 = turned(bit_xor(d3, a0), 16)
+  let c2 = bit_and(c2 + d3, 4294967295)
+  let b1 = turned(bit_xor(b1, c2), 12)
+  let a0 = bit_and(a0 + b1 + block.number_at(at + 4 * (order.byte(r + 9) - 65), 4), 4294967295)
+  let d3 = turned(bit_xor(d3, a0), 8)
+  let c2 = bit_and(c2 + d3, 4294967295)
+  let b1 = turned(bit_xor(b1, c2), 7)
+  let a1 = bit_and(a1 + b2 + block.number_at(at + 4 * (order.byte(r + 10) - 65), 4), 4294967295)
+  let d0 = turned(bit_xor(d0, a1), 16)
+  let c3 = bit_and(c3 + d0, 4294967295)
+  let b2 = turned(bit_xor(b2, c3), 12)
+  let a1 = bit_and(a1 + b2 + block.number_at(at + 4 * (order.byte(r + 11) - 65), 4), 4294967295)
+  let d0 = turned(bit_xor(d0, a1), 8)
+  let c3 = bit_and(c3 + d0, 4294967295)
+  let b2 = turned(bit_xor(b2, c3), 7)
+  let a2 = bit_and(a2 + b3 + block.number_at(at + 4 * (order.byte(r + 12) - 65), 4), 4294967295)
+  let d1 = turned(bit_xor(d1, a2), 16)
+  let c0 = bit_and(c0 + d1, 4294967295)
+  let b3 = turned(bit_xor(b3, c0), 12)
+  let a2 = bit_and(a2 + b3 + block.number_at(at + 4 * (order.byte(r + 13) - 65), 4), 4294967295)
+  let d1 = turned(bit_xor(d1, a2), 8)
+  let c0 = bit_and(c0 + d1, 4294967295)
+  let b3 = turned(bit_xor(b3, c0), 7)
+  let a3 = bit_and(a3 + b0 + block.number_at(at + 4 * (order.byte(r + 14) - 65), 4), 4294967295)
+  let d2 = turned(bit_xor(d2, a3), 16)
+  let c1 = bit_and(c1 + d2, 4294967295)
+  let b0 = turned(bit_xor(b0, c1), 12)
+  let a3 = bit_and(a3 + b0 + block.number_at(at + 4 * (order.byte(r + 15) - 65), 4), 4294967295)
+  let d2 = turned(bit_xor(d2, a3), 8)
+  let c1 = bit_and(c1 + d2, 4294967295)
+  let b0 = turned(bit_xor(b0, c1), 7)
+  if r < 96 {
+    mixed(block, at, order, r + 16, a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, d0, d1, d2, d3)
+  } else {
+    let half = empty_bytes().push_bytes(bit_xor(a0, c0), 4).push_bytes(bit_xor(a1, c1), 4).push_bytes(bit_xor(a2, c2), 4)
+    let most = half.push_bytes(bit_xor(a3, c3), 4).push_bytes(bit_xor(b0, d0), 4).push_bytes(bit_xor(b1, d1), 4)
+    most.push_bytes(bit_xor(b2, d2), 4).push_bytes(bit_xor(b3, d3), 4)
+  }
+}
+
+fn turned(x: Int, by: Int) -> Int { bit_or(shift_right(x, by), bit_and(shift_left(x, 32 - by), 4294967295)) }
+
+pub fn hex(b: Bytes) -> Str {
+  let digits = "0123456789abcdef"
+  let out = for i in 0..b.byte_count() with out = empty_bytes() {
+    out.push_bytes(digits.byte(b.byte_at(i) / 16), 1).push_bytes(digits.byte(b.byte_at(i) % 16), 1)
+  }
+  out.copy_text(0, out.byte_count())
+}

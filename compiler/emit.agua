@@ -105,7 +105,7 @@ fn blank_ctx() -> Ctx {
 
 fn emit(p: Program, src: Source, testing: Bool) -> Str {
   provide Writer(p, src, [], [], [], [], blank_ctx(), 0, map(), map(), map(), [], 0, map(), []) {
-    for s in sort_strs(p.services.keys()) { Writing.decl("static Inst *cur_${s};") }
+    for s in sort_strs(p.services.keys()) { Writing.decl("static Inst *cur_${c_name(s)};") }
     for name in sort_strs(p.layers.keys()) { emit_layer(name, must(p.layers.lookup(name))) }
     let main = if testing { test_main() } else { program_main() }
     let guard = if testing { "#define AGUA_TEST\n" } else { "" }
@@ -127,6 +127,9 @@ fn c_str(s: Str) -> Str {
   }
   out ++ "\""
 }
+
+// Clang allows `$`, which no name in Agua has.
+fn c_name(name: Str) -> Str { name.split(".").join("\$") }
 
 fn or_zero(xs: List<Str>) -> Str { if xs == [] { "0" } else { xs.join(", ") } }
 fn or_void(xs: List<Str>) -> Str { if xs == [] { "void" } else { xs.join(", ") } }
@@ -317,7 +320,7 @@ fn func_name(name: Str, targs: List<Ty>) -> Str needs Writing {
   match Writing.func_id(key) {
     Some(id) => id
     None => {
-      let id = "${Writing.fresh("f")}_${name}"
+      let id = "${Writing.fresh("f")}_${c_name(name)}"
       Writing.name_func(key, id)
       id
     }
@@ -383,12 +386,12 @@ fn emit_layer(name: Str, l: Layer) needs Writing {
   let wanted = must(Writing.program().services.lookup(l.implements))
   let ops = for i in 0..l.ops.len() with out = [] {
     let op = wanted[i].name
-    emit_function(l.ops[i], "${name}.${op}", "${name}_${op}", ["Inst *self"], map(), None)
-    out.push("${name}_${op}")
+    emit_function(l.ops[i], "${name}.${op}", "${c_name(name)}_${op}", ["Inst *self"], map(), None)
+    out.push("${c_name(name)}_${op}")
   }
   let flags = for s in l.state with out = [] { out.push(if is_boxed(s.ty) { "1" } else { "0" }) }
-  Writing.data("static const void *const ops_${name}[] = {${or_zero(ops)}};")
-  Writing.data("static const char boxed_${name}[] = {${or_zero(flags)}};")
+  Writing.data("static const void *const ops_${c_name(name)}[] = {${or_zero(ops)}};")
+  Writing.data("static const char boxed_${c_name(name)}[] = {${or_zero(flags)}};")
 }
 
 fn program_main() -> Str needs Writing {
@@ -444,7 +447,7 @@ fn test_main() -> Str needs Writing {
     let guarded = for t in types.push(f.sig.ret) with found = false { found || is_guarded(p, t) }
     let promises = f.pre != [] || f.post != [] || guarded
     // Without effects or type parameters a function can be called with any input, at any time.
-    if f.sig.span.start < Writing.source().user && promises && f.sig.uses == [] && f.sig.tparams == [] {
+    if f.sig.span.start < Writing.source().library && promises && f.sig.uses == [] && f.sig.tparams == [] {
       cases.push(contract_case(name, f, types))
     } else {
       cases
@@ -516,7 +519,7 @@ fn emit_expr(e: TExpr, tail: Bool) -> Str needs Writing {
   let ty = actual(e.ty)
   match e.kind {
     KInt(n) => {
-      if e.span.start < Writing.source().user { Writing.note_int(n) }
+      if e.span.start < Writing.source().library { Writing.note_int(n) }
       "INT64_C(${n})"
     }
     KBool(b) => if b { "1" } else { "0" }
@@ -807,9 +810,9 @@ fn emit_provide(ty: Ty, name: Str, args: List<TExpr>, body: TExpr) -> Str needs 
   let words = for a in emit_atoms(args) with out = [] { out.push("(I)${moved(a.ty, a.name)}") }
   let t = hold(ty, "0")
   let inst = Writing.fresh("i")
-  let cur = "cur_${must(Writing.program().layers.lookup(name)).implements}"
+  let cur = "cur_${c_name(must(Writing.program().layers.lookup(name)).implements)}"
   Writing.line("{ I st_${inst}[] = {${or_zero(words)}};")
-  let fields = "ops_${name}, &${cur}, ${cur}, ${args.len()}, boxed_${name}, st_${inst}"
+  let fields = "ops_${c_name(name)}, &${cur}, ${cur}, ${args.len()}, boxed_${c_name(name)}, st_${inst}"
   Writing.line("__attribute__((cleanup(leave))) Inst ${inst} = {${fields}};\n${cur} = &${inst};")
   let ctx = Writing.ctx()
   Writing.set_ctx(Ctx { ..ctx, provided: ctx.provided.push(Provision { by: name, inst }) })
@@ -936,9 +939,9 @@ fn emit_call(e: TExpr, tail: Bool) -> Option<Str> needs Writing {
     }
     KOp(name, op, args) => {
       let sig = must(p.services.lookup(name))[op].sig
-      let values = for a in emit_atoms(args) with out = ["cur_${name}"] { out.push(moved(a.ty, a.name)) }
+      let values = for a in emit_atoms(args) with out = ["cur_${c_name(name)}"] { out.push(moved(a.ty, a.name)) }
       let types = for p in sig.params with out = "" { out ++ ", ${c_type(p.ty)}" }
-      Some("((${c_return(sig, map())} (*)(Inst *${types}))cur_${name}->ops[${op}])(${values.join(", ")})")
+      Some("((${c_return(sig, map())} (*)(Inst *${types}))cur_${c_name(name)}->ops[${op}])(${values.join(", ")})")
     }
     _ => trap("only calls can be called")
   }

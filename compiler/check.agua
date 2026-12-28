@@ -799,7 +799,7 @@ fn infer_name(at: Span, name: Str) -> TExpr needs Checking fails Diag {
         let help = "call it, as in `${name}(..)`; functions are not values yet"
         fail oops_help("unknown_name", at, "`${name}` is a function", help)
       }
-      fail oops("unknown_name", at, "there is no `${name}` here")
+      fail Diag { ..oops("unknown_name", at, "there is no `${name}` here"), help: use_help(name) }
     }
   }
 }
@@ -865,7 +865,13 @@ fn infer_call(at: Span, name: Str, args: List<Expr>) -> TExpr needs Checking fai
     typed(at, TyNever, KCall("trap", [], check_args("`trap`", args, [TyStr], at)?))
   } else {
     match Checking.names().sigs.lookup(name) {
-      None => fail oops("unknown_name", at, "there is no function `${name}`")
+      None => {
+        // In `x.f()`, an unknown `x` matters more: it may be a module that the file does not use.
+        if args != [] {
+          let _ = infer(args[0])?
+        }
+        fail oops("unknown_name", at, "there is no function `${name}`")
+      }
       Some(sig) => {
         for n in sig.uses { use_service(n, at)? }
         let targs = fresh_types(sig.tparams)

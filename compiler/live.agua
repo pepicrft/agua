@@ -382,7 +382,7 @@ fn words_in(text: Str, i: Int, out: List<Str>) -> List<Str> {
     out
   } else if is_word(text.byte(i)) {
     let end = word_end(text, i)
-    words_in(text, end, out.push(text.slice(i, end)))
+    words_in(text, end, out.push(text.slice(i, end)).push(text.slice(i, full_name_end(text, i))))
   } else {
     words_in(text, i + 1, out)
   }
@@ -522,7 +522,7 @@ fn seen_in(source: Source, items: List<Item>, texts: List<TextMarks>) -> Known {
     match items[i] {
       FuncItem(f) => {
         let at = extent(items[i])
-        let again = source.text.slice(at.head, at.end).find_text("${f.name}(", 0) != None
+        let again = source.text.slice(at.head, at.end).find_text("${last_part(f.name)}(", 0) != None
         Known { wholes: s.wholes.put(f.name, whole), loops: if again { s.loops.put(f.name, true) } else { s.loops } }
       }
       LayerItem(n, _, _, _) => Known { ..s, wholes: s.wholes.put(n.name, whole) }

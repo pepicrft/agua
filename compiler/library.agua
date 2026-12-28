@@ -1,0 +1,242 @@
+// The standard library: modules that a file names with `use`. Their text is part of the compiler.
+//
+// A module is compiled like the files of a program, one function at a time, so a program contains only what it reaches.
+// To keep names apart, everything a module declares is called `module.name` from the first look at its tokens on. The rest
+// of the compiler does not know about modules.
+
+fn library_names() -> List<Str> { ["ascii", "dns", "hash", "http"] }
+
+fn library_text(name: Str) -> Option<Str> {
+  match name {
+    "ascii" => Some(embed "../std/ascii/ascii.agua")
+    "dns" => Some(embed "../std/dns/dns.agua")
+    "hash" => Some(embed "../std/hash/hash.agua")
+    "http" => Some(embed "../std/http/http.agua")
+    _ => None
+  }
+}
+
+// What to do about a name that means nothing here, if it is that of a module.
+fn use_help(name: Str) -> Option<Str> {
+  if library_names().contains(name) { Some("write `use ${name}` at the top of this file") } else { None }
+}
+
+// What names mean in a file. `module` is empty in a program. `own` has what the module declares, and `uses` the same for
+// each module the file uses. Both say which names are `pub`.
+struct Naming { module: Str, own: Map<Str, Bool>, uses: Map<Str, Map<Str, Bool>> }
+
+fn plain_naming() -> Naming { Naming { module: "", own: map(), uses: map() } }
+
+// ---- Which modules a program needs ----
+
+// The modules that a file names at its start.
+fn uses_in(text: Str, i: Int, out: List<Str>) -> List<Str> {
+  if i >= text.size() {
+    out
+  } else if is_blank(text.byte(i)) {
+    uses_in(text, i + 1, out)
+  } else if text.has_at(i, "//") {
+    uses_in(text, line_end(text, i), out)
+  } else if text.has_at(i, "use ") {
+    let end = word_end(text, i + 4)
+    if end == i + 4 { out } else { uses_in(text, end, out.push(text.slice(i + 4, end))) }
+  } else {
+    out
+  }
+}
+
+// `wanted` from `i` on, and the modules they use in turn. Ones that do not exist are reported where they are named.
+fn all_modules(wanted: List<Str>, i: Int, found: List<Str>) -> List<Str> {
+  if i == wanted.len() {
+    found
+  } else {
+    match library_text(wanted[i]) {
+      Some(text) => {
+        if found.contains(wanted[i]) {
+          all_modules(wanted, i + 1, found)
+        } else {
+          all_modules(wanted ++ uses_in(text, 0, []), i + 1, found.push(wanted[i]))
+        }
+      }
+      None => all_modules(wanted, i + 1, found)
+    }
+  }
+}
+
+fn naming_of(text: Str, module: Str, declared: Map<Str, Map<Str, Bool>>) -> Naming {
+  let uses = for name in uses_in(text, 0, []) with uses = map() {
+    match declared.lookup(name) {
+      Some(names) => uses.put(name, names)
+      None => uses
+    }
+  }
+  Naming { module, own: declared.lookup(module).or(map()), uses }
+}
+
+struct Listing { names: Map<Str, Bool>, depth: Int, in_enum: Bool, shown: Bool }
+
+// Everything a module declares, and whether it is `pub`. The variants of an enum are as visible as the enum.
+fn declared_in(text: Str) -> Map<Str, Bool> {
+  let toks = lex_heads(text, 0) catch { _ => [] }
+  let start = Listing { names: map(), depth: 0, in_enum: false, shown: false }
+  let done = for i in 0..toks.len() with s = start {
+    let before = if i > 0 { toks[i - 1].tok } else { TokEnd }
+    match toks[i].tok {
+      TokSign(sign) => Listing { ..s, depth: s.depth + nesting(sign) }
+      TokLower(name) => if s.depth == 0 && before == TokWord("fn") { Listing { ..s, names: s.names.put(name, is_pub(toks, i - 2)) } } else { s }
+      TokUpper(name) => {
+        if s.depth == 0 && ["struct", "enum", "service", "layer"].contains(word_of(before)) {
+          let shown = is_pub(toks, i - 2)
+          Listing { ..s, names: s.names.put(name, shown), in_enum: before == TokWord("enum"), shown }
+        } else if s.in_enum && s.depth == 1 && (before == TokSign("{") || before == TokSign(",")) {
+          Listing { ..s, names: s.names.put(name, s.shown) }
+        } else {
+          s
+        }
+      }
+      _ => s
+    }
+  }
+  done.names
+}
+
+fn is_pub(toks: List<Token>, i: Int) -> Bool { i >= 0 && toks[i].tok == TokLower("pub") }
+
+fn word_of(t: Tok) -> Str {
+  match t {
+    TokWord(w) => w
+    _ => ""
+  }
+}
+
+fn nesting(sign: Str) -> Int {
+  match sign {
+    "(" => 1
+    "[" => 1
+    "{" => 1
+    ")" => -1
+    "]" => -1
+    "}" => -1
+    _ => 0
+  }
+}
+
+// ---- Full names ----
+
+struct Renaming { out: List<Token>, depth: Int, next: Int }
+
+// Gives the names of modules in full. A lowercase name means a function only where it is called or declared: elsewhere it is
+// a variable or a field.
+fn in_full(toks: List<Token>, naming: Naming) -> List<Token> fails Diag {
+  if naming.module == "" && naming.uses.keys() == [] {
+    toks
+  } else {
+    let done = for i in 0..toks.len() with s = (Renaming { out: [], depth: 0, next: 0 }) {
+      if i < s.next {
+        s
+      } else {
+        let t = toks[i]
+        let before = if i > 0 { toks[i - 1].tok } else { TokEnd }
+        match t.tok {
+          TokSign(sign) => Renaming { ..s, out: s.out.push(t), depth: s.depth + nesting(sign) }
+          TokLower(name) => {
+            let of_module = before != TokSign(".") && naming.uses.has(name) && is_sign(toks, i + 1, ".") && i + 2 < toks.len()
+            let member = if of_module { member_name(toks, i + 2) } else { "" }
+            if member != "" {
+              let at = until(t.span, toks[i + 2].span)
+              let full = shown_name(name, member, must(naming.uses.lookup(name)), at)?
+              let tok = if is_capital(member.byte(0)) { TokUpper(full) } else { TokLower(full) }
+              Renaming { ..s, out: s.out.push(Token { ..t, tok, span: at }), next: i + 3 }
+            } else {
+              let operation = before == TokSign(".") && i > 1 && is_upper(toks[i - 2].tok)
+              let nested = before == TokWord("fn") && s.depth > 0
+              let means_function = !operation && !nested && (before == TokWord("fn") || is_sign(toks, i + 1, "("))
+              let tok = if means_function && naming.own.has(name) { TokLower("${naming.module}.${name}") } else { t.tok }
+              Renaming { ..s, out: s.out.push(Token { ..t, tok }) }
+            }
+          }
+          TokUpper(name) => {
+            let tok = if naming.own.has(name) { TokUpper("${naming.module}.${name}") } else { t.tok }
+            Renaming { ..s, out: s.out.push(Token { ..t, tok }) }
+          }
+          _ => Renaming { ..s, out: s.out.push(t) }
+        }
+      }
+    }
+    done.out
+  }
+}
+
+fn is_sign(toks: List<Token>, i: Int, sign: Str) -> Bool { i < toks.len() && !toks[i].fresh && toks[i].tok == TokSign(sign) }
+
+fn is_upper(t: Tok) -> Bool {
+  match t {
+    TokUpper(_) => true
+    _ => false
+  }
+}
+
+// The function, type or variant after `module.`, or nothing if this is a field of a variable with the same name.
+fn member_name(toks: List<Token>, i: Int) -> Str {
+  match toks[i].tok {
+    TokUpper(name) => name
+    TokLower(name) => if is_sign(toks, i + 1, "(") { name } else { "" }
+    _ => ""
+  }
+}
+
+fn shown_name(module: Str, name: Str, names: Map<Str, Bool>, at: Span) -> Str fails Diag {
+  if names.lookup(name) != Some(true) {
+    let all = for n in names.keys() with all = [] { if names.lookup(n) == Some(true) { all.push("`${n}`") } else { all } }
+    let why = if names.has(name) { "`${module}.${name}` is not `pub`" } else { "`${module}` has no `${name}`" }
+    fail oops_help("unknown_name", at, why, "it has ${all.join(", ")}")
+  }
+  "${module}.${name}"
+}
+
+// Where a name that may have a module in front ends.
+fn full_name_end(text: Str, i: Int) -> Int {
+  let end = word_end(text, i)
+  if end > i && end + 1 < text.size() && text.byte(end) == 46 && is_word(text.byte(end + 1)) { word_end(text, end + 1) } else { end }
+}
+
+fn last_part(name: Str) -> Str {
+  let parts = name.split(".")
+  parts[parts.len() - 1]
+}
+
+test "what a module declares" {
+  let text = "use a\n// x\npub fn f(b: Int) -> Int { g(b) }\nfn g<T>(x: T) -> T { x }\npub enum E { One, Two(Str, F), Three }\nstruct F { h: Int }\nservice S {\n  fn op(x: Int)\n}\n"
+  let names = declared_in(text)
+  assert names.keys() == ["f", "g", "E", "One", "Two", "Three", "F", "S"]
+  assert (for n in names.keys() with all = [] { if names.lookup(n) == Some(true) { all.push(n) } else { all } }) == ["f", "E", "One", "Two", "Three"]
+  assert uses_in("// one\n\nuse a\nuse b // c\nfn use c", 0, []) == ["a", "b"]
+}
+
+fn full_text(text: Str, naming: Naming) -> Str fails Diag {
+  (for t in in_full(lex(text, 0)?, naming)? with out = [] {
+    match t.tok {
+      TokLower(s) => out.push(s)
+      TokUpper(s) => out.push(s)
+      TokWord(s) => out.push(s)
+      TokSign(s) => out.push(s)
+      _ => out
+    }
+  }).join(" ")
+}
+
+test "names in full" {
+  let names = map().put("f", true).put("T", true).put("g", false)
+  let program = Naming { module: "", own: map(), uses: map().put("m", names) }
+  let module = Naming { module: "m", own: names, uses: map() }
+  let show = [
+    full_text("m.f(m.T(x)) m.f x.m.f(1) f(T)", program) catch { d => d.msg },
+    full_text("m.g(1)", program) catch { d => d.msg },
+    full_text("m.h(1)", program) catch { d => d.msg },
+    full_text("fn f(f: T) { x.f(f) + x.f + S.f(1) } layer L for S { fn f() { f() } }", module) catch { d => d.msg },
+  ]
+  assert show == [
+    "m.f ( m.T ( x ) ) m . f x . m . f ( ) f ( T )", "`m.g` is not `pub`", "`m` has no `h`",
+    "fn m.f ( f : m.T ) { x . m.f ( f ) + x . f + S . f ( ) } layer L for S { fn f ( ) { m.f ( ) } }",
+  ]
+}

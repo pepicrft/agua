@@ -1,0 +1,57 @@
+# The web server for tests/net.agua. It writes its port to the file it is given, and stops after a minute.
+import http.server, os, sys, threading, time
+
+stored = {}
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def answer(self, status, body=b""):
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def do_PUT(self):
+        stored[self.path] = self.rfile.read(int(self.headers["Content-Length"]))
+        self.answer(201)
+
+    def do_GET(self):
+        if self.path in stored:
+            self.answer(200, stored[self.path])
+        elif self.path == "/chunked":
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            for part in (b"a" * 70000, b"b" * 5, b""):
+                self.wfile.write(b"%x\r\n%s\r\n" % (len(part), part))
+        elif self.path == "/cut":
+            self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nabc")
+            self.close_connection = True
+        elif self.path == "/slow":
+            time.sleep(1)
+            self.close_connection = True
+        elif self.path == "/drip":
+            self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n")
+            try:
+                for _ in range(9):
+                    time.sleep(0.1)
+                    self.wfile.write(b"a")
+            except OSError:
+                pass
+            self.close_connection = True
+        else:
+            self.answer(404, b"no")
+
+    do_HEAD = do_GET
+
+    def log_message(self, *_):
+        pass
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+threading.Timer(60, lambda: os._exit(0)).start()
+with open(sys.argv[1] + ".new", "w") as f:
+    f.write(str(server.server_port))
+os.rename(sys.argv[1] + ".new", sys.argv[1])
+server.serve_forever()

@@ -85,9 +85,9 @@ service Cursor {
   fn origin() -> Origin
 }
 
-struct Origin { text: Str, base: Int }
+struct Origin { text: Str, base: Int, naming: Naming }
 
-layer Tokens(toks: List<Token>, at: Int, header: Bool, text: Str, base: Int) for Cursor {
+layer Tokens(toks: List<Token>, at: Int, header: Bool, text: Str, base: Int, naming: Naming) for Cursor {
   fn peek() -> Token { toks[at] }
   fn before() -> Span { toks[if at == 0 { 0 } else { at - 1 }].span }
   fn advance() { if at + 1 < toks.len() { become at = at + 1 } }
@@ -97,11 +97,26 @@ layer Tokens(toks: List<Token>, at: Int, header: Bool, text: Str, base: Int) for
     old
   }
   fn is_block_ahead() -> Bool { header }
-  fn origin() -> Origin { Origin { text, base } }
+  fn origin() -> Origin { Origin { text, base, naming } }
 }
 
-fn parse(text: Str, base: Int, toks: List<Token>) -> List<Item> fails Diag {
-  provide Tokens(toks, 0, false, text, base) { items_from([])? }
+fn parse(text: Str, base: Int, toks: List<Token>, naming: Naming) -> List<Item> fails Diag {
+  provide Tokens(in_full(toks, naming)?, 0, false, text, base, naming) {
+    skip_uses()?
+    items_from([])?
+  }
+}
+
+// Everything else about them was settled before parsing.
+fn skip_uses() needs Cursor fails Diag {
+  if Cursor.peek().tok == TokLower("use") {
+    Cursor.advance()
+    let name = lower("a module of the standard library")?
+    if !Cursor.origin().naming.uses.has(name) {
+      fail oops_help("unknown_name", Cursor.before(), "there is no module `${name}`", "there are ${library_names().join(", ")}")
+    }
+    skip_uses()?
+  }
 }
 
 fn items_from(out: List<Item>) -> List<Item> needs Cursor fails Diag {
@@ -169,6 +184,7 @@ fn upper(what: Str) -> Str needs Cursor fails Diag {
       Cursor.advance()
       s
     }
+    TokLower(s) => fail Diag { ..unexpected("${what} (capitalized)"), help: use_help(s) }
     _ => fail unexpected("${what} (capitalized)")
   }
 }
@@ -284,6 +300,8 @@ fn pats(close: Str, out: List<Pat>) -> List<Pat> needs Cursor fails Diag {
 // ---- Items ----
 
 fn item() -> Item needs Cursor fails Diag {
+  // It only matters to those who use a module, which was settled before parsing.
+  if Cursor.peek().tok == TokLower("pub") { Cursor.advance() }
   let start = Cursor.peek().span
   if is("fn") {
     FuncItem(function()?)
@@ -340,6 +358,8 @@ fn item() -> Item needs Cursor fails Diag {
       }
       None => fail oops("syntax_error", at, "a test name is a plain, non-empty string")
     }
+  } else if Cursor.peek().tok == TokLower("use") {
+    fail oops("syntax_error", start, "`use` goes before everything else in a file")
   } else {
     fail unexpected("`fn`, `struct`, `enum`, `service`, `layer` or `test`")
   }
@@ -553,10 +573,17 @@ fn unary() -> Expr needs Cursor fails Diag {
   }
 }
 
+fn module_help(e: Expr) -> Option<Str> {
+  match e.kind {
+    AName(name) => use_help(name)
+    _ => None
+  }
+}
+
 fn postfix(e: Expr) -> Expr needs Cursor fails Diag {
   let start = e.span
   if eat(".") {
-    let name = lower("a field or function name")?
+    let name = lower("a field or function name") catch { d => fail Diag { ..d, help: module_help(e) } }
     if joined("(") {
       Cursor.advance()
       let args = exprs(")")?
@@ -698,8 +725,8 @@ fn str_parts(parts: List<Part>) -> List<StrPart> needs Cursor fails Diag {
       PartText(s) => out.push(StrText(s))
       PartCode(a, b) => {
         let text = origin.text.slice(a, b)
-        let toks = lex(text, origin.base + a)?
-        let e = provide Tokens(toks, 0, false, text, origin.base + a) {
+        let toks = in_full(lex(text, origin.base + a)?, origin.naming)?
+        let e = provide Tokens(toks, 0, false, text, origin.base + a, origin.naming) {
           let e = expr()?
           if !at_end() { fail unexpected("`}`") }
           e
@@ -862,11 +889,11 @@ fn parse_files(s: Source) -> List<Item> fails Diag {
   }
 }
 
-fn parse_heads(text: Str, start: Int, s: Source) -> Parsed fails Diag { Items(parse(text, start, lex_heads(text, start)?)?) }
+fn parse_heads(text: Str, start: Int, s: Source) -> Parsed fails Diag { Items(parse(text, start, lex_heads(text, start)?, naming_at(s, start))?) }
 
 fn parse_text(text: Str, start: Int, s: Source) -> Parsed fails Diag {
   let file = for f in s.files with path = "" { if f.start <= start && start < s.user { f.path } else { path } }
-  Items(parse(text, start, embed_files(lex(text, start)?, folder_of(file, file.size()), s.embedded)?)?)
+  Items(parse(text, start, embed_files(lex(text, start)?, folder_of(file, file.size()), s.embedded)?, naming_at(s, start))?)
 }
 
 fn is_unread(body: Option<Expr>) -> Bool {

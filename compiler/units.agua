@@ -81,15 +81,27 @@ fn with_owner(owners: Map<Str, List<Int>>, name: Str, i: Int) -> Map<Str, List<I
   owners.put(name, owners.lookup(name).or([]).push(i))
 }
 
-fn named_in(text: Str, i: Int, end: Int, owners: Map<Str, List<Int>>, found: Map<Int, Bool>) -> Map<Int, Bool> {
+// The name that a word stands for in a file with this naming.
+fn meant_by(text: Str, i: Int, after: Int, naming: Naming) -> Str {
+  let word = text.slice(i, after)
+  if naming.uses.has(word) && after < text.size() && text.byte(after) == 46 {
+    text.slice(i, full_name_end(text, i))
+  } else if naming.own.has(word) {
+    "${naming.module}.${word}"
+  } else {
+    word
+  }
+}
+
+fn named_in(text: Str, i: Int, end: Int, naming: Naming, owners: Map<Str, List<Int>>, found: Map<Int, Bool>) -> Map<Int, Bool> {
   if i >= end {
     found
   } else if is_word(text.byte(i)) {
     let after = word_end(text, i)
-    let more = for owner in owners.lookup(text.slice(i, after)).or([]) with found = found { found.put(owner, true) }
-    named_in(text, after, end, owners, more)
+    let more = for owner in owners.lookup(meant_by(text, i, after, naming)).or([]) with found = found { found.put(owner, true) }
+    named_in(text, after, end, naming, owners, more)
   } else {
-    named_in(text, i + 1, end, owners, found)
+    named_in(text, i + 1, end, naming, owners, found)
   }
 }
 
@@ -98,7 +110,10 @@ struct TextMarks { head: Mark, whole: Mark }
 
 fn text_marks(source: Source, item: Item) -> TextMarks {
   let at = extent(item)
-  let start = empty_bytes().push_bytes(at.start - source.lines[line_at(source.lines, at.start)], 8)
+  let column = empty_bytes().push_bytes(at.start - source.lines[line_at(source.lines, at.start)], 8)
+  // The same words mean something else in a file that uses other modules.
+  let naming = naming_at(source, at.start)
+  let start = for name in naming.uses.keys() with b = column.put_text(naming.module) { b.put_text(name) }
   let head = mark_of(start.push_text(source.text.slice(at.start, at.head)))
   TextMarks { head, whole: mark_of(empty_bytes().put_mark(head).push_text(source.text.slice(at.head, at.end))) }
 }
@@ -112,13 +127,15 @@ fn provided_by(source: Source, item: Item) -> List<Str> {
     }
     _ => []
   }
-  for i in 1..parts.len() with out = [] { out.push(parts[i].slice(0, word_end(parts[i], 0))) }
+  let naming = naming_at(source, extent(item).start)
+  for i in 1..parts.len() with out = [] { out.push(meant_by(parts[i], 0, word_end(parts[i], 0), naming)) }
 }
 
 fn outline(source: Source, item: Item, marks: TextMarks, owners: Map<Str, List<Int>>) -> Outline {
   let at = extent(item)
-  let heads = named_in(source.text, at.start, at.head, owners, map())
-  let all = named_in(source.text, at.head, at.end, owners, heads)
+  let naming = naming_at(source, at.start)
+  let heads = named_in(source.text, at.start, at.head, naming, owners, map())
+  let all = named_in(source.text, at.head, at.end, naming, owners, heads)
   Outline { head: marks.head, whole: marks.whole, heads: heads.keys(), all: all.keys() }
 }
 

@@ -7,7 +7,7 @@ struct Under { agua: Str, folder: Str }
 
 fn main() needs Console, Files, Process fails FileError {
   let under = Under { agua: Process.args().get(0).or("build/agua"), folder: Process.temp_dir() }
-  let failed = own_tests(under)? + examples(under)? + search(under)? + proofs(under)? + mistakes(under)? + traps(under)? + backends(under)? + cache(under)? + reloading(under)? + itself(under)?
+  let failed = own_tests(under)? + examples(under)? + search(under)? + proofs(under)? + mistakes(under)? + traps(under)? + backends(under)? + network(under)? + modules(under)? + cache(under)? + reloading(under)? + itself(under)?
   let _ = Process.run(["rm", "-r", under.folder])
   Console.print(if failed == 0 { "all checks passed" } else { "${failed} checks failed" })
   Process.exit(if failed == 0 { 0 } else { 1 })
@@ -36,7 +36,7 @@ fn verdict(name: Str, ok: Bool, ran: Ran) -> Int needs Console {
 fn has_text(whole: Str, part: Str) -> Bool { whole.split(part).len() > 1 }
 
 fn own_tests(under: Under) -> Int needs Console, Files, Process fails FileError {
-  let paths = ["tests/semantics.agua", "compiler", "examples/hello.agua", "examples/bank.agua", "examples/tree.agua"]
+  let paths = ["tests/semantics.agua", "tests/modules.agua", "compiler", "std/ascii", "std/hash", "std/dns", "std/http", "examples/hello.agua", "examples/bank.agua", "examples/tree.agua"]
   for path in paths with failed = 0 {
     let ran = agua(under, ["test", path])?
     failed + verdict("agua test ${path}", ran.status == 0, ran)
@@ -168,6 +168,10 @@ fn mistakes(under: Under) -> Int needs Console, Files, Process fails FileError {
     },
     Mistake { code: "syntax_error", text: "fn a() -> List<Int> { parallel for i in 0..3 with n = 0 { n } }" },
     Mistake { code: "cannot_embed", text: "fn a() -> Str { embed \"nope\" }" },
+    Mistake { code: "unknown_name", text: "use nope\nfn a() { }" },
+    Mistake { code: "unknown_name", text: "use dns\nfn a() { let b = dns.must_have(None) }" },
+    Mistake { code: "syntax_error", text: "use http\nfn a(e: dns.Error) { }" },
+    Mistake { code: "syntax_error", text: "fn a() { }\nuse ascii" },
   ]
   for m in all with failed = 0 {
     let ran = program(under, "check", m.text)?
@@ -207,6 +211,60 @@ fn backends(under: Under) -> Int needs Console, Files, Process fails FileError {
     let theirs = agua(Under { ..under, agua: "sh" }, ["-c", "printf 'one\n\nlast' | \"\$0\" a 'b c'", exe])?
     let ok = native.status == 0 && optimized.status == 0 && mine.output != "" && mine == theirs
     failed + verdict("clang agrees on ${path}", ok, mine)
+  }
+}
+
+// Talks to a server on this machine, through native code and through clang.
+fn network(under: Under) -> Int needs Console, Files, Process fails FileError {
+  let folder = "${under.folder}/net"
+  let start = [
+    "mkdir \"\$0\" || exit 1",
+    "python3 tests/server.py \"\$0/port\" >/dev/null 2>&1 & echo \$! >\"\$0/server\"",
+    "for i in \$(seq 500); do test -f \"\$0/port\" && exit 0; sleep 0.01; done; exit 1",
+  ].join("\n")
+  let status = Process.run(["sh", "-c", start, folder])
+  let expected = [
+    "201 0 true", "200 200000 true true", "200 0 true", "200 70005 true", "404 2 true", "http.CutOff", "http.Lost(TimedOut)", "http.Lost(TimedOut)",
+    "http.TooLarge(1000)", "http.NeedsTls(\"localhost\")", "http.Lost(NetFailed(\"Connection refused\"))", "",
+  ].join("\n")
+  let failed = if status != 0 {
+    verdict("a server for the network checks starts", false, Ran { status, output: "" })
+  } else {
+    let port = Files.read("${folder}/port")?
+    for how in [[], ["--optimize"]] with failed = 0 {
+      let built = agua(under, ["build", "tests/net.agua", "-o", "${folder}/program"] ++ how)?
+      let ran = if built.status == 0 { agua(Under { ..under, agua: "${folder}/program" }, [port])? } else { built }
+      failed + verdict("talks HTTP to a server${if how == [] { "" } else { ", through clang" }}", ran == Ran { status: 0, output: expected }, ran)
+    }
+  }
+  let _ = Process.run(["sh", "-c", "kill \$(cat \"\$0/server\")", folder])
+  failed
+}
+
+// A program contains only what it reaches of the modules it uses.
+fn modules(under: Under) -> Int needs Console, Files, Process fails FileError {
+  if !Process.platform().starts_with("linux") {
+    0
+  } else {
+    let hello = Files.read("examples/hello.agua")?
+    let plain = "${under.folder}/plain"
+    let using = "${under.folder}/using"
+    Files.write("${under.folder}/plain.agua", hello)?
+    Files.write("${under.folder}/using.agua", "use http\nuse hash\n" ++ hello)?
+    let first = agua(under, ["build", "${plain}.agua", "-o", plain])?
+    let second = agua(under, ["build", "${using}.agua", "-o", using])?
+    let same = first.status == 0 && second.status == 0 && Process.run(["cmp", "-s", plain, using]) == 0
+    let failed = verdict("a module that is not needed adds nothing", same, second)
+    // Taking the module away from one of two files has to make that file wrong, although its other text stays the same.
+    let folder = "${under.folder}/two"
+    let call = "fn a() -> Str { ascii.lowercase(\"A\") }\n"
+    Files.replace("${folder}/one.agua", empty_bytes().push_text("use ascii\n" ++ call))?
+    Files.write("${folder}/two.agua", "use ascii\nfn main() needs Console { Console.print(a() ++ ascii.lowercase(\"B\")) }\n")?
+    let works = agua(under, ["run", folder])?
+    Files.write("${folder}/one.agua", "\n" ++ call)?
+    let wrong = agua(under, ["run", folder])?
+    let ok = works.output == "ab\n" && wrong.status == 2 && has_text(wrong.output, "there is no `ascii` here")
+    failed + verdict("a cached build notices that a file stopped using a module", ok, wrong)
   }
 }
 

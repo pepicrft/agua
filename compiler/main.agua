@@ -141,15 +141,29 @@ fn read_files(path: Str) -> List<Written> needs Files fails Str {
 fn load(path: Str, native: Bool) -> Source needs Files fails Str { join_files(read_files(path)?, native) }
 
 fn join_files(all: List<Written>, native: Bool) -> Source needs Files {
-  let empty = Source { files: [], user: 0, runtime: 0, text: "", lines: [], embedded: map() }
-  let user = for f in all with s = empty {
-    Source { ..s, files: s.files.push(File { path: f.path, start: s.text.size() }), text: s.text ++ f.text ++ "\n" }
+  let empty = Source { files: [], library: 0, user: 0, runtime: 0, text: "", lines: [], embedded: map() }
+  let used = for f in all with used = [] { used ++ uses_in(f.text, 0, []) }
+  let modules = all_modules(used, 0, [])
+  let declared = for name in modules with declared = map() { declared.put(name, declared_in(must(library_text(name)))) }
+  let program = for f in all with s = empty {
+    // Text that is in no file comes from `agua dev`, and can name anything.
+    let naming = if f.path == "(agua)" { Naming { ..plain_naming(), uses: declared } } else { naming_of(f.text, "", declared) }
+    with_file_text(s, f, naming)
+  }
+  let start = Source { ..program, library: program.text.size() }
+  let user = for name in modules with s = start {
+    let text = must(library_text(name))
+    with_file_text(s, Written { path: "std/${name}.agua", text }, naming_of(text, name, declared))
   }
   let n = user.text.size()
   let shared = Source { ..user, user: n, text: user.text ++ prelude_text() }
   let runtime = shared.text.size()
   let whole = Source { ..shared, runtime, text: if native { shared.text ++ native_text() } else { shared.text } }
   Source { ..whole, lines: line_starts(whole.text, 0, [0]), embedded: read_embedded(whole) }
+}
+
+fn with_file_text(s: Source, f: Written, naming: Naming) -> Source {
+  Source { ..s, files: s.files.push(File { path: f.path, start: s.text.size(), naming }), text: s.text ++ f.text ++ "\n" }
 }
 
 // The files that a program embeds, by path. Looking for too many does no harm, and `embed_files` reports missing ones.

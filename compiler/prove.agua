@@ -1312,7 +1312,7 @@ fn claims(items: List<Item>, whole: Program, user: Int) -> List<Claim> {
 }
 
 fn prove_all(items: List<Item>, whole: Program, source: Source) -> List<Verdict> {
-  let all = claims(items, whole, source.user)
+  let all = claims(items, whole, source.library)
   parallel for c in all {
     match c {
       ClaimFunction(name, f) => prove_function(whole, source.text, name, f)

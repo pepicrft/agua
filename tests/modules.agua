@@ -1,0 +1,46 @@
+// Names from modules next to the program's own. Run by `agua test tests/modules.agua`.
+
+use ascii
+use dns
+use hash
+use http
+
+// The modules have all of these names too.
+struct Url { host: Int }
+enum Mine { BadUrl, NoAnswer(Int) }
+fn lower(c: Int) -> Int { c + 1 }
+fn header(n: Int) -> Int { n * 2 }
+fn waiting(n: Int) -> Int { n }
+
+fn host_of(text: Str) -> Str fails http.Error { http.parse_url(text)?.host }
+
+fn shown(e: http.Error) -> Str {
+  match e {
+    http.BadUrl(text) => text
+    http.Lookup(dns.NoSuchHost(host)) => host
+    _ => "${e}"
+  }
+}
+
+test "own names and those of modules stay apart" {
+  assert lower(65) == 66 && ascii.lower(65) == 97
+  assert header(waiting(4)) == 8 && http.header([http.Header { name: "A", value: "b" }], "a") == Some("b")
+  assert Url { host: 1 }.host == 1 && [BadUrl, NoAnswer(1)].len() == 2
+}
+
+test "a variable may have the name of a module" {
+  let http = Url { host: 7 }
+  assert http.host == 7 && "${http.host}" == "7"
+}
+
+test "modules in texts, types, patterns and failures" {
+  assert "${ascii.lowercase("AB")} ${http.CutOff}" == "ab http.CutOff"
+  let hosts = for text in ["http://a.b/c", "nope"] with out: List<Str> = [] {
+    let host = host_of(text) catch { e => "failed: ${shown(e)}" }
+    out.push(host)
+  }
+  assert hosts == ["a.b", "failed: nope"]
+  assert shown(http.Lookup(dns.NoSuchHost("x"))) == "x"
+}
+
+test "hashing" { assert hash.hex(hash.blake3(empty_bytes())).starts_with("af1349b9f5f9a1a6") }

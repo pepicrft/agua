@@ -5,11 +5,12 @@ struct Span { start: Int, end: Int } where start <= end
 
 struct Diag { code: Str, msg: Str, span: Span, help: Option<Str> }
 
-struct File { path: Str, start: Int }
+struct File { path: Str, start: Int, naming: Naming }
 
-// All the text of a program: its files, then the prelude.
+// All the text of a program: its files, the modules of the library that they use, then the prelude.
 struct Source {
   files: List<File>,
+  library: Int, // where the modules start
   user: Int, // where the prelude starts
   runtime: Int, // where the runtime of native programs starts, or the end
   text: Str,
@@ -73,6 +74,15 @@ fn place(source: Source, at: Int) -> Place {
   }
 }
 
+// What names mean at a place.
+fn naming_at(source: Source, at: Int) -> Naming {
+  if at >= source.user {
+    plain_naming()
+  } else {
+    for f in source.files with naming = plain_naming() { if f.start <= at { f.naming } else { naming } }
+  }
+}
+
 fn line_end(text: Str, i: Int) -> Int { text.find_text("\n", i).or(text.size()) }
 
 fn repeated(s: Str, times: Int) -> Str {
@@ -120,8 +130,8 @@ test "sorting" {
 
 test "a position names its file, line and column" {
   let text = "one\ntwo\nthrée x\n"
-  let files = [File { path: "a", start: 0 }, File { path: "b", start: 4 }]
-  let source = Source { files, user: text.size(), runtime: text.size(), text, lines: line_starts(text, 0, [0]), embedded: map() }
+  let files = [File { path: "a", start: 0, naming: plain_naming() }, File { path: "b", start: 4, naming: plain_naming() }]
+  let source = Source { files, library: text.size(), user: text.size(), runtime: text.size(), text, lines: line_starts(text, 0, [0]), embedded: map() }
   assert place(source, 1) == Place { path: "a", line: 1, column: 2 }
   assert place(source, 15) == Place { path: "b", line: 2, column: 7 }
 }

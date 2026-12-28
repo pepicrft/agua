@@ -75,6 +75,30 @@ all of them together, so a cached build writes the same bytes as one from scratc
 program and target, and one with the finished program, in `~/.cache/agua` or the folder in `AGUA_CACHE`. `AGUA_CACHE=`
 turns the cache off.
 
+## How the standard library is linked
+
+The source of the modules is part of the compiler. A module that a file uses is compiled like the rest of the program, one
+function at a time, and the linker keeps what `main` reaches. `use http` alone leaves `hello` the same, byte for byte. A
+program that fetches a page is 53 KB, about half of it from the library, and needs no C library. The cache keeps the
+compiled functions, so only the first build pays for them.
+
+What stays stable is the `pub` part of the source and not a binary interface. A binary interface would fix how values lie
+in memory and how calls pass them, for the sake of mixing pieces from different compilers. Agua never does that: each
+program is built whole, by one compiler.
+
+Blood also links statically and drops what a program does not reach. It ships its library compiled in advance, for exactly
+one build of its compiler, and the system's linker does the dropping.
+
+Every name in a module is written in full, as in `http.fetch`, before parsing. Everything after that, such as the
+checker, the cache and the linker, only sees longer names.
+
+## How the network is used
+
+Only the `Net` service touches the network, and it only moves bytes. DNS and HTTP are pure functions from the bytes that
+have arrived to what they mean, after the libraries of Blood and Rust. So tests need no server: they cut a reply at every
+byte, and `agua test` fills it with junk. A reply that two programs could read differently is refused, for example one
+that gives its length twice.
+
 ## How `parallel for` runs
 
 The first process starts the passes in order. When enough work is left to be worth it, it forks copies of itself, which
@@ -103,7 +127,7 @@ yet.
 ## What is missing
 
 - Functions as values, which `map` and `filter` need
-- Modules: a program can have many files, but they share one set of names
+- Modules of your own: only the standard library has them, and the files of a program share one set of names
 - Floating-point numbers, and removing a key from a map
 - Layers that use other services
 - A formatter and editor support

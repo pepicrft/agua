@@ -1,0 +1,145 @@
+// What went wrong, in one word, or nothing.
+fn problem(e: Error) -> Str {
+  match e {
+    BadUrl(_) => "url"
+    BadHeader(_) => "header"
+    NeedsTls(_) => "tls"
+    Lookup(_) => "lookup"
+    Lost(_) => "lost"
+    BadReply(_) => "reply"
+    TooLarge(_) => "large"
+    CutOff => "cut"
+  }
+}
+
+fn no_url() -> Url { Url { secure: false, host: "", port: 0, path: "" } }
+fn url_of(text: Str) -> Url {
+  let url = parse_url(text) catch { _ => no_url() }
+  url
+}
+
+test "urls" {
+  assert url_of("http://a.b") == Url { secure: false, host: "a.b", port: 80, path: "/" }
+  assert url_of("https://a.b:8/c/d?e=/f") == Url { secure: true, host: "a.b", port: 8, path: "/c/d?e=/f" }
+  assert url_of("https://a.b?c:d/") == Url { secure: true, host: "a.b", port: 443, path: "/?c:d/" }
+  assert url_of("http://[::1]:90/x") == Url { secure: false, host: "::1", port: 90, path: "/x" }
+  assert host_header(url_of("http://[::1]:90/x")) == "[::1]:90" && host_header(url_of("https://a:443")) == "a"
+  assert host_header(url_of("https://a:80")) == "a:80"
+  for wrong in ["", "a.b", "ftp://a", "http://", "http:///x", "http://a:", "http://a:0", "http://a:65536", "http://a:+8", "http://a:8:9", "http://me:pw@a/", "http://a b/", "http://a/\r\nX: y", "http://a/#b", "http://a/é", "http://[::1", "http://[::1]8", "http://[a]/", "http://[1.2.3.4]/", "http://::1/"] {
+    assert url_of(wrong) == no_url()
+  }
+}
+
+fn sent_text(method: Str, headers: List<Header>, body: Str) -> Str {
+  let request = Request { method, url: url_of("http://a:8/b"), headers, body: empty_bytes().push_text(body) }
+  let b = request_bytes(request) catch { e => empty_bytes().push_text(problem(e)) }
+  b.copy_text(0, b.byte_count())
+}
+
+test "requests" {
+  let key = [Header { name: "X-Key", value: "a b" }]
+  assert sent_text("GET", key, "") == "GET /b HTTP/1.1\r\nHost: a:8\r\nX-Key: a b\r\n\r\n"
+  assert sent_text("PUT", [], "") == "PUT /b HTTP/1.1\r\nHost: a:8\r\nContent-Length: 0\r\n\r\n"
+  assert sent_text("PUT", [], "hé") == "PUT /b HTTP/1.1\r\nHost: a:8\r\nContent-Length: 3\r\n\r\nhé"
+  for value in ["a\r\nB: c", "a\nb", "a\rb"] { assert sent_text("GET", [Header { name: "X", value }], "") == "header" }
+  for name in ["", "a b", "a:", "a\r\n", "é", "Host", "content-LENGTH", "Transfer-Encoding"] {
+    assert sent_text("GET", [Header { name, value: "x" }], "") == "header"
+  }
+  assert sent_text("GET /x HTTP/1.1\r\n", [], "") == "header"
+}
+
+struct Tried { problem: Str, reply: Reply }
+
+// Reads a reply that arrives in two pieces, after which the server closes the connection.
+fn tried(method: Str, text: Bytes, cut: Int, limit: Int) -> Tried {
+  let none = Reply { status: 0, headers: [], body: empty_bytes(), reusable: false }
+  let done = in_two(method, text, cut, limit) catch { e => Tried { problem: problem(e), reply: none } }
+  done
+}
+
+fn in_two(method: Str, text: Bytes, cut: Int, limit: Int) -> Tried fails Error {
+  let first = received(receiving(method, limit), text.copy_bytes(0, cut))?
+  let second = if first.part == Complete { first } else { received(first, text.copy_bytes(cut, text.byte_count()))? }
+  Tried { problem: "", reply: if second.part == Complete { second.reply } else { ended(second)? } }
+}
+
+fn reply_to(method: Str, text: Str) -> Tried { tried(method, empty_bytes().push_text(text), text.size(), 100) }
+fn body_of(t: Tried) -> Str { if t.problem == "" { t.reply.body.copy_text(0, t.reply.body.byte_count()) } else { t.problem } }
+fn ok_with(rest: Str) -> Str { "HTTP/1.1 200 OK\r\n" ++ rest }
+
+test "the ways a body can end" {
+  let sized = reply_to("GET", ok_with("Content-Length: 3\r\nX: 1\r\n\r\nabc"))
+  assert body_of(sized) == "abc" && sized.reply.status == 200 && sized.reply.reusable
+  assert header(sized.reply.headers, "x") == Some("1") && header(sized.reply.headers, "y") == None
+  let chunked = reply_to("GET", ok_with("Transfer-Encoding: Chunked\r\n\r\n3;a=\"b\"\r\nabc\r\n0A\r\n0123456789\r\n0\r\nT: 1\r\n\r\n"))
+  assert body_of(chunked) == "abc0123456789" && chunked.reply.reusable
+  let open = reply_to("GET", ok_with("\r\nabc"))
+  assert body_of(open) == "abc" && !open.reply.reusable
+  for none in [reply_to("HEAD", ok_with("Content-Length: 3\r\n\r\n")), reply_to("GET", "HTTP/1.1 204 \r\n\r\n"), reply_to("GET", "HTTP/1.1 304\r\nContent-Length: 3\r\n\r\n")] {
+    assert body_of(none) == "" && none.reply.reusable
+  }
+  let late = reply_to("GET", "HTTP/1.1 103 Early\r\nX: 1\r\n\r\nHTTP/1.1 404 No\r\nContent-Length: 1\r\n\r\na")
+  assert late.reply.status == 404 && late.reply.headers.len() == 1 && body_of(late) == "a"
+}
+
+test "when a connection is not used again" {
+  assert !reply_to("GET", ok_with("Content-Length: 1\r\nConnection: x, Close\r\n\r\na")).reply.reusable
+  assert !reply_to("GET", "HTTP/1.0 200 OK\r\nContent-Length: 1\r\n\r\na").reply.reusable
+  // The server sent more than it said.
+  let more = reply_to("GET", ok_with("Content-Length: 1\r\n\r\nabc"))
+  assert body_of(more) == "a" && !more.reply.reusable
+}
+
+test "replies that are refused" {
+  for head in [
+    "Content-Length: 3\r\nContent-Length: 4\r\n", "Content-Length: 3\r\nTransfer-Encoding: chunked\r\n", "Content-Length: +3\r\n",
+    "Content-Length: 3, 3\r\n", "Content-Length: \r\n", "Content-Length: 99999999999999999999\r\n", "Transfer-Encoding: gzip, chunked\r\n",
+    "Content-Length : 3\r\n", " folded: 3\r\n", ": 3\r\n", "nothing\r\n", "X: a\rb\r\n", "X: a\nY: b\r\n", "X: é\r\n", "é: a\r\n",
+  ] {
+    assert body_of(reply_to("GET", ok_with(head ++ "\r\nabc"))) == "reply"
+  }
+  for text in ["HTTP/2 200 OK\r\n\r\n", "HTTP/1.1 20 OK\r\n\r\n", "HTTP/1.1 2000\r\n\r\n", "HTTP/1.1 101 Switch\r\n\r\n", "<html>\r\n", ok_with("X: ${repeated_text("a", 66000)}")] {
+    assert body_of(reply_to("GET", text)) == "reply"
+  }
+  for chunks in ["\r\nabc", "x\r\n", "-1\r\n", "3\r\nabcd\r\n", "3\r\nabc\n0\r\n\r\n", "1 1\r\n", "0\r\nbad\r\n\r\n", "1000000000000000\r\n"] {
+    assert body_of(reply_to("GET", ok_with("Transfer-Encoding: chunked\r\n\r\n" ++ chunks))) == "reply"
+  }
+}
+
+test "a body has to fit the limit" {
+  let long = repeated_text("a", 101)
+  let whole = repeated_text("a", 100)
+  assert body_of(reply_to("GET", ok_with("Content-Length: 100\r\n\r\n" ++ whole))) == whole
+  assert body_of(reply_to("GET", ok_with("Content-Length: 101\r\n\r\n"))) == "large"
+  assert body_of(reply_to("GET", ok_with("\r\n" ++ whole))) == whole
+  assert body_of(reply_to("GET", ok_with("\r\n" ++ long))) == "large"
+  assert body_of(reply_to("GET", ok_with("Transfer-Encoding: chunked\r\n\r\n64\r\n${whole}\r\n0\r\n\r\n"))) == whole
+  assert body_of(reply_to("GET", ok_with("Transfer-Encoding: chunked\r\n\r\n64\r\n${whole}\r\n1\r\n"))) == "large"
+}
+
+test "a reply reads the same wherever it is cut, and never passes for whole when its end is missing" {
+  for text in [
+    ok_with("Content-Length: 3\r\nX: 1\r\n\r\nabc"),
+    ok_with("Transfer-Encoding: chunked\r\n\r\n3;k=v\r\na\r\n\r\n11\r\n0123456789abcdefg\r\n0\r\nT: 1\r\n\r\n"),
+    "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 500 No\r\nContent-Length: 2\r\n\r\n\r\n",
+  ] {
+    let b = empty_bytes().push_text(text)
+    let n = b.byte_count()
+    let whole = tried("GET", b, n, 100)
+    assert whole.problem == "" && whole.reply.reusable
+    for cut in 0..n {
+      assert tried("GET", b, cut, 100) == whole
+      assert tried("GET", b.copy_bytes(0, cut), cut, 100).problem == "cut"
+    }
+  }
+}
+
+test "a reply can hold anything" (junk: List<Int>, at: Int) {
+  let b = empty_bytes().push_text(ok_with("Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"))
+  let n = b.byte_count()
+  let bad = for i in 0..junk.len() with b = b { b.set_bytes(bit_and(at + i * 5, 1023) % n, bit_and(junk[i], 255), 1) }
+  let done = tried("GET", bad, bit_and(at, 1023) % n, 100)
+  assert done.problem != "" || done.reply.body.byte_count() <= 100
+}
+
+fn repeated_text(s: Str, n: Int) -> Str { for _ in 0..n with out = "" { out ++ s } }

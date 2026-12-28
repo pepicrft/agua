@@ -1,0 +1,29 @@
+// Text in protocols, where letters and digits are single bytes and nothing depends on a language.
+
+pub fn lower(c: Int) -> Int { if c >= 65 && c <= 90 { c + 32 } else { c } }
+
+pub fn lowercase(s: Str) -> Str {
+  let b = for i in 0..s.size() with b = empty_bytes() { b.push_bytes(lower(s.byte(i)), 1) }
+  b.copy_text(0, b.byte_count())
+}
+
+// Whether two names are the same when capitals do not count.
+pub fn same(a: Str, b: Str) -> Bool { a.size() == b.size() && lowercase(a) == lowercase(b) }
+
+pub fn is_letter(c: Int) -> Bool { lower(c) >= 97 && lower(c) <= 122 }
+pub fn is_digit(c: Int) -> Bool { c >= 48 && c <= 57 }
+
+// Reads a number that has nothing but digits: no sign, no spaces, and at most 15 of them. `base` is 10 or 16.
+pub fn number(s: Str, base: Int) -> Option<Int>
+  requires base == 10 || base == 16
+{
+  let n = for i in 0..s.size() with n = if s == "" || s.size() > 15 { -1 } else { 0 } {
+    let d = digit(s.byte(i))
+    if n < 0 || d >= base { -1 } else { n * base + d }
+  }
+  if n < 0 { None } else { Some(n) }
+}
+
+fn digit(c: Int) -> Int {
+  if is_digit(c) { c - 48 } else if lower(c) >= 97 && lower(c) <= 102 { lower(c) - 87 } else { 99 }
+}

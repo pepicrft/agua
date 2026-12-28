@@ -1,0 +1,47 @@
+// Talks to the server that tests/run.agua starts, whose port is the first argument.
+
+use hash
+use http
+
+fn main() needs Clock, Console, Files, Net, Process, Random {
+  let base = "http://localhost:${Process.args()[0]}"
+  let connection = http.connect(url_of(base), 5000) catch { e => trap("${e}") }
+  // One connection takes several requests, with bodies of more than one read.
+  let big = for i in 0..200000 with b = empty_bytes() { b.push_bytes(i % 251, 1) }
+  let name = hash.hex(hash.blake3(big))
+  Console.print(told(sent(connection, "PUT", "${base}/${name}", big)))
+  let back = sent(connection, "GET", "${base}/${name}", empty_bytes())
+  Console.print("${told(back)} ${hash.hex(hash.blake3(back.body)) == name}")
+  Console.print(told(sent(connection, "HEAD", "${base}/${name}", empty_bytes())))
+  Console.print(told(sent(connection, "GET", "${base}/chunked", empty_bytes())))
+  Console.print(told(sent(connection, "GET", "${base}/missing", empty_bytes())))
+  Net.close(connection)
+  Console.print(alone("${base}/cut"))
+  Console.print(alone("${base}/slow"))
+  Console.print(alone("${base}/drip"))
+  Console.print(alone("${base}/${name}"))
+  Console.print(alone("https://localhost/"))
+  Console.print(alone("http://127.0.0.1:1/"))
+}
+
+fn url_of(text: Str) -> http.Url {
+  let url = http.parse_url(text) catch { e => trap("${e}") }
+  url
+}
+
+fn request(method: Str, url: Str, body: Bytes) -> http.Request { http.Request { method, url: url_of(url), headers: [], body } }
+
+fn sent(connection: Int, method: Str, url: Str, body: Bytes) -> http.Reply needs Clock, Net {
+  http.exchange(connection, request(method, url, body), 1000000, 5000) catch { e => trap("${e}") }
+}
+
+fn told(r: http.Reply) -> Str { "${r.status} ${r.body.byte_count()} ${r.reusable}" }
+
+fn alone(url: Str) -> Str needs Clock, Files, Net, Random {
+  let shown = whole(url) catch { e => "${e}" }
+  shown
+}
+
+fn whole(url: Str) -> Str needs Clock, Files, Net, Random fails http.Error {
+  told(http.fetch(request("GET", url, empty_bytes()), 1000, 300)?)
+}

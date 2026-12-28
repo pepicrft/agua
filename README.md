@@ -79,7 +79,8 @@ covers WebAssembly, the web, mobile and packages. [Hot reloading](docs/reloading
 
 [`AGENTS.md`](AGENTS.md) has the principles behind the language and the rules for working on it.
 
-The compiler is in [`compiler/`](compiler/). Its runtimes and prelude are in [`runtime/`](runtime/).
+The compiler is in [`compiler/`](compiler/), and the standard library in [`std/`](std/). The runtimes and the prelude are
+in [`runtime/`](runtime/).
 
 `build.sh` needs clang. It compiles `bootstrap/agua.c`, the C that an earlier Agua emitted for itself, uses that to build
 the current sources, and checks that the result reproduces itself.

@@ -161,6 +161,34 @@ test "greets" {
 }
 ```
 
+## The standard library
+
+A file names the modules it wants before everything else in it. Their functions, types and variants then have the module
+in front, so they never clash with yours.
+
+```rust
+use http
+
+fn status(address: Str) -> Int needs Clock, Files, Net, Random fails http.Error {
+  let request = http.Request { method: "GET", url: http.parse_url(address)?, headers: [], body: empty_bytes() }
+  http.fetch(request, 1000000, 5000)?.status
+}
+```
+
+| Module | What it has |
+|---|---|
+| `ascii` | `lower(byte)`, `lowercase(text)`, `same(a, b)` which ignores capitals, `is_letter(byte)`, `is_digit(byte)`, `number(text, base) -> Option<Int>` |
+| `dns` | `addresses(host, timeout_ms) -> List<Bytes>`, best one first; `address(text) -> Option<Bytes>` for one like `127.0.0.1` |
+| `hash` | `blake3(bytes) -> Bytes`, `hex(bytes) -> Str` |
+| `http` | `Url`, `Header`, `Request`, `Reply`; `parse_url(text)`, `header(headers, name) -> Option<Str>`, `fetch(request, limit, timeout_ms) -> Reply`; `connect(url, timeout_ms)` and `exchange(connection, request, limit, timeout_ms)` for several requests on one connection |
+
+`limit` is the most bytes a body may have. `http` speaks HTTP/1.1 without TLS, so it refuses `https` with `NeedsTls`.
+
+A program contains only the functions it reaches, so a `use` by itself adds nothing. In a file that uses `http`,
+`http.f(..)` always means the module, also when a variable has that name.
+
+Modules mark with `pub` what others can use. Your own programs cannot declare modules yet.
+
 ## Tests
 
 A test has no access to the outside world, so it must `provide` every service it uses. A test with parameters runs with

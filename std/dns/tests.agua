@@ -1,0 +1,62 @@
+fn bytes_of(all: List<Int>) -> Bytes { for n in all with b = empty_bytes() { b.push_bytes(n, 1) } }
+
+test "addresses" {
+  assert address("192.168.0.255") == Some(bytes_of([192, 168, 0, 255]))
+  for wrong in ["1.2.3", "1.2.3.4.5", "1.2.3.256", "1.2.3.04", "1.2.3.+4", "0x7f.0.0.1", "1.2.3.", "", ":", ":::", "1::2::3", "1:2:3:4:5:6:7", "1:2:3:4:5:6:7:8:9", "1:2:3:4:5:6:7::8", "12345::", "g::", "::1.2.3"] {
+    assert address(wrong) == None
+  }
+  let one = bytes_of([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+  assert address("::1") == Some(one)
+  assert address("0:0:0:0:0:0:0:1") == Some(one)
+  assert address("fe80::A:b") == Some(bytes_of([254, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 11]))
+  assert address("::ffff:1.2.3.4") == Some(bytes_of([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 1, 2, 3, 4]))
+}
+
+test "hosts and servers from files" {
+  let hosts = "# mine\n127.0.0.1\tlocalhost here # not.this\n::1 LOCALHOST\n10.0.0.1 other\n"
+  assert in_hosts_file(hosts, "localhost").len() == 2
+  assert in_hosts_file(hosts, "here") == [bytes_of([127, 0, 0, 1])]
+  assert in_hosts_file(hosts, "not.this") == [] && in_hosts_file(hosts, "127.0.0.1") == []
+  assert name_servers("search x\n#nameserver 9.9.9.9\nnameserver 1.1.1.1\nnameserver fe80::1%eth0\nnameserver 8.8.4.4\n")
+    == [bytes_of([1, 1, 1, 1]), bytes_of([8, 8, 4, 4])]
+  assert name_servers("") == [bytes_of([127, 0, 0, 1])]
+}
+
+// The answer to a question for `a.bc`: an alias, then two addresses, with names that point back.
+fn sample_reply(question: Bytes) -> Bytes {
+  let head = question.set_bytes(2, 129, 1).set_bytes(3, 128, 1).set_bytes(7, 3, 1)
+  let alias = head.push_all(bytes_of([192, 12, 0, 5, 0, 1, 0, 0, 0, 9, 0, 4, 1, 120, 192, 14]))
+  let first = alias.push_all(bytes_of([192, 34, 0, 1, 0, 1, 0, 0, 0, 9, 0, 4, 1, 2, 3, 4]))
+  first.push_all(bytes_of([192, 34, 0, 1, 0, 1, 0, 0, 0, 9, 0, 4, 5, 6, 7, 8]))
+}
+
+test "a question and its answer" {
+  let question = dns_question("a.bc", 1, 513) catch { _ => empty_bytes() }
+  assert question == bytes_of([1, 2, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 97, 2, 98, 99, 0, 0, 1, 0, 1])
+  let reply = sample_reply(question)
+  assert dns_answer(question, reply, 1) == Some([bytes_of([1, 2, 3, 4]), bytes_of([5, 6, 7, 8])])
+  assert dns_answer(question, reply.set_bytes(13, 65, 1), 1) != None
+  // Another number, another name, a question instead of an answer, and a server that failed.
+  assert dns_answer(question, reply.set_bytes(0, 9, 1), 1) == None
+  assert dns_answer(question, reply.set_bytes(13, 98, 1), 1) == None
+  assert dns_answer(question, reply.set_bytes(2, 1, 1), 1) == None
+  assert dns_answer(question, reply.set_bytes(3, 130, 1), 1) == None
+  assert dns_answer(question, reply.set_bytes(3, 131, 1), 1) == Some([])
+  for n in 0..reply.byte_count() { assert dns_answer(question, reply.copy_bytes(0, n), 1) == None }
+}
+
+test "a reply can hold anything" (junk: List<Int>, at: Int) {
+  let question = dns_question("a.bc", 1, 513) catch { _ => empty_bytes() }
+  let reply = sample_reply(question)
+  let n = reply.byte_count()
+  let bad = for i in 0..junk.len() with b = reply { b.set_bytes(bit_and(at + i * 7, 1023) % n, bit_and(junk[i], 255), 1) }
+  for a in dns_answer(question, bad, 1).or([]) { assert a.byte_count() == 4 }
+}
+
+test "names that cannot be asked for" {
+  for name in ["", ".", "a..b", ".a", repeated_text("a", 64), repeated_text("a.", 127) ++ "b"] {
+    assert (dns_question(name, 1, 0) catch { _ => empty_bytes() }) == empty_bytes()
+  }
+}
+
+fn repeated_text(s: Str, n: Int) -> Str { for _ in 0..n with out = "" { out ++ s } }

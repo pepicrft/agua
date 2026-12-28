@@ -17,7 +17,7 @@ On Linux, Agua writes x86-64 and ARM64 executables itself, without a C compiler,
 | Executable | x86-64 | ARM64 | x86-64 through clang |
 |---|---|---|---|
 | `hello` | 4,665 bytes | 5,620 bytes | 10,096 bytes |
-| The compiler | 742,534 bytes | 816,048 bytes | 957,744 bytes |
+| The compiler | 797,907 bytes | 873,792 bytes | 1,020,784 bytes |
 
 Small programs against Zig 0.17.1 and Blood 0.0.24 on Linux x86-64. Each language uses its standard library and its
 setting for the smallest executable (`ReleaseSmall`, stripped and without threads, and `--opt z`). Memory is the peak.
@@ -93,7 +93,11 @@ local cache. An edit compiles again only what it touched, and callers only when 
 
 - **Cached checks:** `agua check` takes 12 ms for the compiler and does not use the cache yet. A contract's result can be
   cached too, since the search is deterministic.
-- **Remote cache:** machines share units by key, so a branch another machine built only needs linking. Keys need a
+- **The network, in Agua:** TCP, DNS, HTTP/1.1 and BLAKE3 work and are in the standard library, but the
+  compiler does not use them yet. TLS 1.3 comes next, then HTTP/2 for gRPC. Blood and rustls are the references. Until
+  there is TLS, `https` is refused.
+- **Remote cache:** machines share units by key, so a branch another machine built only needs linking. It will speak the
+  protocols that [Struo](https://struo.run/docs/reference/infrastructure/cache) has for its providers. Keys need a
   cryptographic hash first, because today's digest does not resist someone who looks for collisions.
 - **Remote execution:** a function compiles faster than a network round trip, so only batches of units and searches by
   `agua test` are worth sending.
@@ -125,6 +129,6 @@ backend first, and is the first real server written in Agua.
 - **Compatibility is checked.** Signatures say what a caller relies on, so the registry can refuse a minor version that
   removes a function, adds a failure or asks for more in `requires`.
 
-This needs modules first: today all files of a program share one set of names.
+This needs modules in programs first. The standard library has them, but the files of a program share one set of names.
 
 **Done when** the compiler builds a program that uses a package from the registry, and the registry runs on Agua.

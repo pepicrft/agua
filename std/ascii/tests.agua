@@ -1,0 +1,11 @@
+test "numbers" {
+  assert number("0", 10) == Some(0) && number("0042", 10) == Some(42) && number("fF", 16) == Some(255)
+  assert number("999999999999999", 10) == Some(999999999999999) && number("fffffffffffffff", 16) == Some(1152921504606846975)
+  for wrong in ["", "+1", "-1", " 1", "1 ", "a", "1000000000000000", "é"] { assert number(wrong, 10) == None }
+  assert number("g", 16) == None && number("0x1", 16) == None
+}
+
+test "letters" {
+  assert lowercase("Content-LENGTH é[@") == "content-length é[@"
+  assert same("Host", "hOST") && !same("Host", "Hosts") && !same("[", "{")
+}

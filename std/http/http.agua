@@ -1,0 +1,297 @@
+// An HTTP/1.1 client, after RFC 9110 and 9112. `Receiving` turns bytes into a reply however they arrive, and knows nothing
+// about connections. Only `connect`, `exchange` and `fetch` use the network.
+//
+// There is no TLS yet, so `https` is refused and never sent in the clear.
+
+use ascii
+use dns
+
+pub enum Error {
+  BadUrl(Str),
+  BadHeader(Str),
+  NeedsTls(Str),
+  Lookup(dns.Error),
+  Lost(NetError),
+  BadReply(Str),
+  TooLarge(Int), // the limit
+  CutOff,
+}
+
+pub struct Url { secure: Bool, host: Str, port: Int, path: Str }
+pub struct Header { name: Str, value: Str }
+pub struct Request { method: Str, url: Url, headers: List<Header>, body: Bytes }
+
+// `reusable` says that the connection can take another request.
+pub struct Reply { status: Int, headers: List<Header>, body: Bytes, reusable: Bool }
+
+pub fn header(headers: List<Header>, name: Str) -> Option<Str> {
+  for h in headers with found = None { if found == None && ascii.same(h.name, name) { Some(h.value) } else { found } }
+}
+
+// ---- Addresses of pages ----
+
+pub fn parse_url(text: Str) -> Url fails Error {
+  let secure = text.starts_with("https://")
+  if !secure && !text.starts_with("http://") { fail BadUrl(text) }
+  for i in 0..text.size() { if text.byte(i) <= 32 || text.byte(i) >= 127 || text.byte(i) == 35 { fail BadUrl(text) } }
+  let start = if secure { 8 } else { 7 }
+  let slash = text.find_text("/", start).or(text.size())
+  let query = text.find_text("?", start).or(text.size())
+  let end = if query < slash { query } else { slash }
+  let place = text.slice(start, end)
+  let rest = text.slice(end, text.size())
+  let path = if rest.starts_with("/") { rest } else { "/" ++ rest }
+  // An IPv6 address is in brackets, because it has colons itself.
+  let bracket = if place.starts_with("[") { place.find_text("]", 0).or(-1) } else { 0 }
+  if bracket < 0 { fail BadUrl(text) }
+  let colon = place.find_text(":", bracket).or(place.size())
+  let host = if bracket > 0 { place.slice(1, bracket) } else { place.slice(0, colon) }
+  let known = if bracket > 0 { colon == bracket + 1 && host.split(":").len() > 1 && dns.address(host) != None } else { is_host(host) }
+  let digits = if colon == place.size() { if secure { "443" } else { "80" } } else { place.slice(colon + 1, place.size()) }
+  let port = ascii.number(digits, 10).or(0)
+  if !known || port < 1 || port > 65535 { fail BadUrl(text) }
+  Url { secure, host, port, path }
+}
+
+// Letters, digits, dots and dashes. That also refuses a name and password, which would end up in logs.
+fn is_host(s: Str) -> Bool {
+  for i in 0..s.size() with fine = s != "" {
+    let c = s.byte(i)
+    fine && (ascii.is_letter(c) || ascii.is_digit(c) || c == 45 || c == 46 || c == 95)
+  }
+}
+
+fn host_header(u: Url) -> Str {
+  let name = if u.host.split(":").len() > 1 { "[${u.host}]" } else { u.host }
+  if u.port == (if u.secure { 443 } else { 80 }) { name } else { "${name}:${u.port}" }
+}
+
+// ---- Requests ----
+
+// The characters of a method or the name of a header.
+fn is_token(s: Str) -> Bool {
+  for i in 0..s.size() with fine = s != "" {
+    let c = s.byte(i)
+    fine && (ascii.is_letter(c) || ascii.is_digit(c) || [33, 35, 36, 37, 38, 39, 42, 43, 45, 46, 94, 95, 96, 124, 126].contains(c))
+  }
+}
+
+// A value with a line break in it could add headers, or a whole request, that the caller never meant.
+fn is_value(s: Str) -> Bool { for i in 0..s.size() with fine = true { fine && (s.byte(i) >= 32 && s.byte(i) != 127 || s.byte(i) == 9) } }
+
+fn request_bytes(r: Request) -> Bytes fails Error {
+  if !is_token(r.method) { fail BadHeader(r.method) }
+  let first = "${r.method} ${r.url.path} HTTP/1.1\r\nHost: ${host_header(r.url)}\r\n"
+  let head = for h in r.headers with b = empty_bytes().push_text(first) {
+    let own = ["host", "content-length", "transfer-encoding", "connection"].contains(ascii.lowercase(h.name))
+    // The value may be a secret, so the error leaves it out.
+    if own || !is_token(h.name) || !is_value(h.value) { fail BadHeader(h.name) }
+    b.push_text("${h.name}: ${h.value}\r\n")
+  }
+  let n = r.body.byte_count()
+  let sized = if n > 0 || r.method == "PUT" || r.method == "POST" { head.push_text("Content-Length: ${n}\r\n") } else { head }
+  sized.push_text("\r\n").push_all(r.body)
+}
+
+// ---- Replies ----
+
+// What comes next. The numbers say how many bytes are left of a body or a chunk.
+enum Stage { StatusLine, HeaderLine, Sized(Int), UntilEnd, ChunkSize, ChunkData(Int), ChunkEnd, Trailer, Complete }
+
+// `data` has arrived and is not used yet. `head` counts the bytes of everything but the body.
+struct Receiving { data: Bytes, part: Stage, method: Str, limit: Int, head: Int, kept: Bool, reply: Reply }
+
+fn receiving(method: Str, limit: Int) -> Receiving {
+  let reply = Reply { status: 0, headers: [], body: empty_bytes(), reusable: false }
+  Receiving { data: empty_bytes(), part: StatusLine, method, limit, head: 0, kept: true, reply }
+}
+
+fn max_head() -> Int { 65536 }
+
+// Takes what has arrived. Once `part` is `Complete`, `reply` is whole.
+fn received(r: Receiving, arrived: Bytes) -> Receiving fails Error {
+  advance(Receiving { ..r, data: r.data.push_all(arrived) }, 0)?
+}
+
+// The other side is done, which is how some bodies end.
+fn ended(r: Receiving) -> Reply fails Error {
+  if r.part != UntilEnd { fail CutOff }
+  r.reply
+}
+
+// Uses the data from `at` on, as far as it goes.
+fn advance(r: Receiving, at: Int) -> Receiving fails Error {
+  let left = r.data.byte_count() - at
+  match r.part {
+    Complete => completed(r, left)
+    UntilEnd => {
+      if left > r.limit - r.reply.body.byte_count() { fail TooLarge(r.limit) }
+      waiting(with_body(r, at, left), at + left)
+    }
+    Sized(n) => {
+      let take = if left < n { left } else { n }
+      let next = with_body(r, at, take)
+      if take == n { advance(Receiving { ..next, part: Complete }, at + n)? } else { waiting(Receiving { ..next, part: Sized(n - take) }, at + take) }
+    }
+    ChunkData(n) => {
+      let take = if left < n { left } else { n }
+      let next = with_body(r, at, take)
+      if take == n { advance(Receiving { ..next, part: ChunkEnd }, at + n)? } else { waiting(Receiving { ..next, part: ChunkData(n - take) }, at + take) }
+    }
+    _ => {
+      let end = line_break(r.data, at)
+      let size = (if end < 0 { left } else { end + 2 - at }) + r.head
+      if size > max_head() { fail BadReply("its headers are too long") }
+      if end < 0 {
+        waiting(r, at)
+      } else {
+        advance(after_line(Receiving { ..r, head: size }, r.data.copy_text(at, end))?, end + 2)?
+      }
+    }
+  }
+}
+
+fn completed(r: Receiving, left: Int) -> Receiving {
+  // More than the reply is a mistake of the server, and must not be taken for the next one.
+  Receiving { ..r, reply: Reply { ..r.reply, reusable: r.kept && left == 0 } }
+}
+
+fn waiting(r: Receiving, used: Int) -> Receiving {
+  if used == 0 { r } else { Receiving { ..r, data: r.data.copy_bytes(used, r.data.byte_count()) } }
+}
+
+fn with_body(r: Receiving, at: Int, n: Int) -> Receiving {
+  let more = r.data.copy_bytes(at, at + n)
+  Receiving { ..r, reply: Reply { ..r.reply, body: r.reply.body.push_all(more) } }
+}
+
+// Where the next line ends, or -1. `after_line` refuses lines with half a line break in them.
+fn line_break(b: Bytes, i: Int) -> Int {
+  if i + 1 >= b.byte_count() { -1 } else if b.byte_at(i) == 13 && b.byte_at(i + 1) == 10 { i } else { line_break(b, i + 1) }
+}
+
+fn after_line(r: Receiving, line: Str) -> Receiving fails Error {
+  // Bytes above 127 have no agreed meaning here, and may not even be text.
+  for i in 0..line.size() { if line.byte(i) > 127 { fail BadReply("a header is not plain text") } }
+  if !is_value(line) { fail BadReply("a line has control characters") }
+  match r.part {
+    StatusLine => {
+      let status = if line.size() >= 12 { ascii.number(line.slice(9, 12), 10).or(0) } else { 0 }
+      let known = line.starts_with("HTTP/1.1 ") || line.starts_with("HTTP/1.0 ")
+      if !known || status < 100 || line.size() > 12 && line.byte(12) != 32 { fail BadReply("this is not HTTP/1.1") }
+      // Nobody asked for another protocol.
+      if status == 101 { fail BadReply("the server changed the protocol") }
+      Receiving { ..r, part: HeaderLine, kept: line.byte(7) == 49, reply: Reply { ..r.reply, status, headers: [] } }
+    }
+    HeaderLine => {
+      if line == "" {
+        // The real reply comes after a provisional one.
+        if r.reply.status < 200 { Receiving { ..r, part: StatusLine } } else { with_length(r)? }
+      } else {
+        Receiving { ..r, reply: Reply { ..r.reply, headers: r.reply.headers.push(parse_header(line)?) } }
+      }
+    }
+    ChunkSize => {
+      let digits = line.split(";")[0].split("\t").join(" ").trim()
+      let n = ascii.number(digits, 16).or(-1)
+      if n < 0 { fail BadReply("a chunk has no size") }
+      if n > r.limit - r.reply.body.byte_count() { fail TooLarge(r.limit) }
+      Receiving { ..r, part: if n == 0 { Trailer } else { ChunkData(n) } }
+    }
+    ChunkEnd => {
+      if line != "" { fail BadReply("a chunk is longer than its size") }
+      Receiving { ..r, part: ChunkSize }
+    }
+    // Headers after the body are checked and dropped.
+    Trailer => {
+      if line == "" {
+        Receiving { ..r, part: Complete }
+      } else {
+        let _ = parse_header(line)?
+        r
+      }
+    }
+    _ => trap("only some parts are lines")
+  }
+}
+
+fn parse_header(line: Str) -> Header fails Error {
+  let colon = line.find_text(":", 0).or(0)
+  let name = line.slice(0, colon)
+  if !is_token(name) { fail BadReply("a header has no name") }
+  Header { name, value: line.slice(colon + 1, line.size()).trim() }
+}
+
+// Finds out how the body ends. A reply that says it in two ways is refused: two programs could read it differently.
+fn with_length(r: Receiving) -> Receiving fails Error {
+  let status = r.reply.status
+  let sizes = values(r.reply.headers, "content-length")
+  let codings = values(r.reply.headers, "transfer-encoding")
+  let closing = for v in values(r.reply.headers, "connection") with closing = false {
+    for word in v.split(",") with closing = closing { closing || ascii.lowercase(word.trim()) == "close" }
+  }
+  let next = Receiving { ..r, kept: r.kept && !closing }
+  if sizes.len() + codings.len() > 1 { fail BadReply("it gives its length twice") }
+  let size = if sizes == [] { -1 } else { ascii.number(sizes[0], 10).or(-2) }
+  if size == -2 { fail BadReply("its length is not a number") }
+  if r.method == "HEAD" || status == 204 || status == 304 {
+    Receiving { ..next, part: Complete }
+  } else if codings != [] {
+    if ascii.lowercase(codings[0]) != "chunked" { fail BadReply("its body is encoded as ${codings[0]}") }
+    Receiving { ..next, part: ChunkSize }
+  } else if size >= 0 {
+    if size > r.limit { fail TooLarge(r.limit) }
+    Receiving { ..next, part: Sized(size) }
+  } else {
+    Receiving { ..next, part: UntilEnd, kept: false }
+  }
+}
+
+fn values(headers: List<Header>, name: Str) -> List<Str> {
+  for h in headers with out = [] { if ascii.same(h.name, name) { out.push(h.value) } else { out } }
+}
+
+// ---- Using the network ----
+
+// Opens a connection for requests to one place. The caller closes it.
+pub fn connect(url: Url, timeout_ms: Int) -> Int needs Files, Net, Random fails Error {
+  if url.secure { fail NeedsTls(url.host) }
+  let found = dns.addresses(url.host, timeout_ms) catch { e => fail Lookup(e) }
+  try_each(found, 0, url.port, timeout_ms)?
+}
+
+fn try_each(found: List<Bytes>, i: Int, port: Int, timeout_ms: Int) -> Int needs Net fails Error {
+  Net.connect(found[i], port, timeout_ms) catch { e => {
+    if i + 1 == found.len() { fail Lost(e) }
+    try_each(found, i + 1, port, timeout_ms)?
+  } }
+}
+
+// Sends a request and waits for the reply, whose body may have up to `limit` bytes. After a failure, the connection is of no
+// more use. `timeout_ms` covers the whole reply, so a server cannot hold on by sending a little at a time.
+pub fn exchange(connection: Int, request: Request, limit: Int, timeout_ms: Int) -> Reply needs Clock, Net fails Error {
+  Net.write(connection, request_bytes(request)?) catch { e => fail Lost(e) }
+  read_reply(connection, receiving(request.method, limit), Clock.now_ms() + timeout_ms)?
+}
+
+fn read_reply(connection: Int, r: Receiving, deadline: Int) -> Reply needs Clock, Net fails Error {
+  if Clock.now_ms() > deadline { fail Lost(TimedOut) }
+  let arrived = Net.read(connection) catch { e => fail Lost(e) }
+  if arrived.byte_count() == 0 {
+    ended(r)?
+  } else {
+    let next = received(r, arrived)?
+    if next.part == Complete { next.reply } else { read_reply(connection, next, deadline)? }
+  }
+}
+
+// One request on a connection of its own.
+pub fn fetch(request: Request, limit: Int, timeout_ms: Int) -> Reply needs Clock, Files, Net, Random fails Error {
+  let connection = connect(request.url, timeout_ms)?
+  let reply = exchange(connection, request, limit, timeout_ms) catch { e => {
+    Net.close(connection)
+    fail e
+  } }
+  Net.close(connection)
+  reply
+}
