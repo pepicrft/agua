@@ -10,7 +10,7 @@ ends a statement, and `;` does too.
 |---|---|
 | `Int` | `42`, `1_000`, `-7` (64 bits; overflow stops the program) |
 | `Bool` | `true` |
-| `Str` | `"hi ${name}"` (`\$` writes a dollar) |
+| `Str` | `"hi ${name}"` (`\$` writes a dollar; `\n`, `\r`, `\t`, `\"` and `\\` work too) |
 | `List<T>` | `[1, 2]`, `xs[0]`, `xs ++ ys` |
 | `Map<K, V>` | `map().put("a", 1)`; keys can be of any type and keep their order |
 | `Option<T>` | `Some(3)`, `None` |
@@ -135,6 +135,11 @@ A function that touches the outside world says so with `needs`, and so do its ca
 | `Files` | `read(path) -> Str`, `read_bytes(path) -> Bytes`, `write(path, text)`, `replace(path, bytes)`, `write_program(path, bytes)`, `list(folder) -> List<Str>`, `remove(path)`; all `fails FileError` |
 | `Clock` | `now_ms() -> Int` |
 | `Process` | `args() -> List<Str>`, `variable(name) -> Option<Str>`, `run(command) -> Int`, `exit(code)`, `platform() -> Str`, `temp_dir() -> Str` |
+| `Net` | `connect(address, port, timeout_ms) -> Int`, `write(connection, bytes)`, `read(connection) -> Bytes`, `ask(address, port, question, timeout_ms) -> Bytes`; all `fails NetError`; and `close(connection)` |
+| `Random` | `bytes(count) -> Bytes`, which nobody can guess |
+
+`Net` takes addresses as 4 or 16 bytes. `read` waits until something arrives, and returns no bytes when the other side is
+done. `ask` sends one UDP packet and waits for one. The caller closes what `connect` opened.
 
 `Files.replace` creates the folders it needs, and others see the old file or the new one, never a part of it.
 

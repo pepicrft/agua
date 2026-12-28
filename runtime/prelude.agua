@@ -4,6 +4,7 @@ enum Option<T> { None, Some(T) }
 enum Map<K, V> {} // implemented in runtime.c
 enum Bytes {}
 enum FileError { NotFound(Str), Denied(Str), Other(Str) }
+enum NetError { TimedOut, NetFailed(Str) }
 
 service Console {
   fn print(line: Str)
@@ -35,6 +36,23 @@ service Process {
   // "linux-x64", "linux-arm64" or "macos-arm64"
   fn platform() -> Str
   fn temp_dir() -> Str
+}
+
+// Addresses are the 4 bytes of IPv4 or the 16 of IPv6, first one first. No operation waits longer than `timeout_ms`.
+service Net {
+  // Opens a TCP connection, which the other operations know by the number returned.
+  fn connect(address: Bytes, port: Int, timeout_ms: Int) -> Int fails NetError
+  fn write(connection: Int, data: Bytes) fails NetError
+  // What has arrived, after waiting for some of it. Nothing means that the other side is done.
+  fn read(connection: Int) -> Bytes fails NetError
+  fn close(connection: Int)
+  // Sends one UDP packet and waits for one from the same place.
+  fn ask(address: Bytes, port: Int, question: Bytes, timeout_ms: Int) -> Bytes fails NetError
+}
+
+// Bytes that nobody can guess, from the operating system.
+service Random {
+  fn bytes(count: Int) -> Bytes
 }
 
 fn len<T>(xs: List<T>) -> Int

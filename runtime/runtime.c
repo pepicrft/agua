@@ -4,13 +4,18 @@
 // they cannot form cycles and reference counting frees all of them. An object with one owner may be edited in place.
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <setjmp.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <netinet/in.h>
+#include <sys/random.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -211,6 +216,7 @@ static void show(Buf *b, I v, const Type *t) {
       char c = S(v)->b[i];
       if (c == '\n') buf_c(b, "\\n");
       else if (c == '\t') buf_c(b, "\\t");
+      else if (c == '\r') buf_c(b, "\\r");
       else { if (c == '"' || c == '\\' || c == '$') buf_c(b, "\\"); buf_add(b, &c, 1); }
     }
     buf_c(b, "\"");
@@ -749,6 +755,86 @@ static I host_Clock_now_ms(Type *t, Type *e) {
   struct timespec ts;
   clock_gettime(CLOCK_REALTIME, &ts);
   return (I)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+#ifndef MSG_NOSIGNAL // macOS has an option of the socket for it
+#define MSG_NOSIGNAL 0
+#endif
+static R net_error(Type *e, int code) {
+  if (code == EAGAIN || code == EINPROGRESS || code == ETIMEDOUT) return (R){1, (I)mkdata(e, 0)};
+  P o = mkdata(e, 1);
+  D(o)->f[0] = (I)mkstr(strerror(code), strlen(strerror(code)));
+  return (R){1, (I)o};
+}
+// A socket connected to an address, or -1.
+static int dial(int kind, P address, I port, I ms) {
+  I n = S(address)->len;
+  struct sockaddr_in v4 = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port)};
+  struct sockaddr_in6 v6 = {.sin6_family = AF_INET6, .sin6_port = htons((uint16_t)port)};
+  if (n == 4) memcpy(&v4.sin_addr, S(address)->b, 4);
+  if (n == 16) memcpy(&v6.sin6_addr, S(address)->b, 16);
+  rel(address);
+  if (n != 4 && n != 16) { errno = EAFNOSUPPORT; return -1; }
+  int s = socket(n == 4 ? AF_INET : AF_INET6, kind, 0);
+  if (s < 0) return -1;
+  fcntl(s, F_SETFD, FD_CLOEXEC);
+#ifdef SO_NOSIGPIPE
+  setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &(int){1}, sizeof(int));
+#endif
+  if (ms < 1) ms = 1;
+  struct timeval wait = {ms / 1000, ms % 1000 * 1000};
+  setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof wait);
+  setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &wait, sizeof wait);
+  if (!connect(s, n == 4 ? (void *)&v4 : (void *)&v6, n == 4 ? sizeof v4 : sizeof v6)) return s;
+  int code = errno;
+  close(s);
+  errno = code;
+  return -1;
+}
+static bool send_all(int s, P data) {
+  for (I at = 0, n = S(data)->len; at < n;) {
+    ssize_t done = send(s, S(data)->b + at, n - at, MSG_NOSIGNAL);
+    if (done < 0 && errno != EINTR) return false;
+    if (done > 0) at += done;
+  }
+  return true;
+}
+static R receive_some(int s, Type *e) {
+  static char room[65536];
+  ssize_t n;
+  do n = recv(s, room, sizeof room, 0); while (n < 0 && errno == EINTR);
+  if (n < 0) return net_error(e, errno);
+  P b = mkstr(room, n);
+  b->ty = &Ty_Bytes;
+  return (R){0, (I)b};
+}
+static R host_Net_connect(P address, I port, I ms, Type *t, Type *e) {
+  int s = dial(SOCK_STREAM, address, port, ms);
+  return s < 0 ? net_error(e, errno) : (R){0, s};
+}
+static R host_Net_write(I s, P data, Type *t, Type *e) {
+  R r = send_all((int)s, data) ? (R){0, 0} : net_error(e, errno);
+  rel(data);
+  return r;
+}
+static R host_Net_read(I s, Type *t, Type *e) { return receive_some((int)s, e); }
+static I host_Net_close(I s, Type *t, Type *e) { close((int)s); return 0; }
+static R host_Net_ask(P address, I port, P question, I ms, Type *t, Type *e) {
+  int s = dial(SOCK_DGRAM, address, port, ms);
+  R r = s >= 0 && send_all(s, question) ? receive_some(s, e) : net_error(e, errno);
+  if (s >= 0) close(s);
+  rel(question);
+  return r;
+}
+static P host_Random_bytes(I count, Type *t, Type *e) {
+  I n = count < 0 ? 0 : count;
+  P b = mkstr("", 0);
+  b->ty = &Ty_Bytes;
+  b = bytes_room(b, n);
+  for (I at = 0; at < n; at += 256)
+    if (getentropy(S(b)->b + at, n - at < 256 ? n - at : 256)) { fprintf(stderr, "no random bytes: %s\n", strerror(errno)); exit(102); }
+  S(b)->len = n;
+  return b;
 }
 static P host_Process_args(Type *t, Type *e) {
   P out = mklist(t, 0, host_argc);

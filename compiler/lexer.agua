@@ -217,6 +217,8 @@ fn string_from(text: Str, base: Int, open: Int, i: Int, parts: List<Part>, so_fa
       "\n"
     } else if e == 116 {
       "\t"
+    } else if e == 114 {
+      "\r"
     } else if e == 34 {
       "\""
     } else if e == 92 {
@@ -224,7 +226,7 @@ fn string_from(text: Str, base: Int, open: Int, i: Int, parts: List<Part>, so_fa
     } else if e == 36 {
       "\$"
     } else {
-      let help = "use \\n, \\t, \\\", \\\\ or \\\$"
+      let help = "use \\n, \\r, \\t, \\\", \\\\ or \\\$"
       fail oops_help("syntax_error", span(base + i, base + i + 1), "unknown escape", help)
     }
     string_from(text, base, open, i + 2, parts, so_far ++ plain)?

@@ -3,13 +3,13 @@
 enum Bad { Worse(Int) }
 fn many(a: Int, b: Str, c: Int, d: Str, e: Int, f: List<Int>, g: Int, h: Str, i: Str, j: Int) -> Str requires j > 0 { "${a}${b}${c}${d}${e}${f}${g}${h}${i}${j}" }
 fn spin(a: Int, b: Str, c: Int, d: Str, e: Int, f: List<Int>, g: Int, h: Str, i: Str, j: Int) -> Str { if a == 0 { h ++ i ++ b } else { spin(a - 1, i, c, b, e, f.push(a), g, d, h, j) } }
-fn main() needs Console, Files, Process, Clock fails Bad {
+fn main() needs Console, Files, Process, Clock, Net, Random fails Bad {
   Console.print(many(1, "b", 2, "d", 3, [4, 5], 6, "h" ++ "x", "i", 7))
   Console.print(spin(5, "1", 0, "2", 0, [], 0, "3", "4", 1))
   Console.print("${7 / -2} ${-7 % 3} ${1 - 9223372036854775807} ${-9223372036854775807 - 1} ${shift_left(1, 63)} ${shift_right(-1, 60)} ${shift_left(1, 64)}")
   let b = empty_bytes().push_bytes(-2, 8).push_text("hé").set_bytes(0, 513, 2)
   Console.print("${b} ${b.byte_at(0)} ${b.byte_at(1)} ${b.byte_at(2)} ${b.byte_count()} ${b.push_all(b).byte_count()} ${b == b.push_text("")}")
-  Console.print("${Some("q\"\n\t$é")} ${map().put([1], None).put([2], Some(true))} ${()}")
+  Console.print("${Some("q\"\n\t$é\r")} ${map().put([1], None).put([2], Some(true))} ${()}")
   let d = Process.temp_dir()
   let r = Files.read("/nope") catch { e => "${e}" }
   Console.print(r)
@@ -28,6 +28,12 @@ fn main() needs Console, Files, Process, Clock fails Bad {
   Files.replace("/proc/nope/file", data) catch { NotFound(p) => Console.print(p), _ => Console.print("other") }
   Console.print("${Process.variable("AGUA_TEST_NOPE")} ${Process.variable("AGUA_CACHE") != None}")
   Console.print("${Process.args()} ${Clock.now_ms() > 1700000000000} ${Console.read_line()} ${Console.read_line()} ${Console.read_line()} ${Console.read_line()}")
+  let local = empty_bytes().push_bytes(127, 1).push_bytes(0, 2).push_bytes(1, 1)
+  let _ = Net.connect(local, 1, 1000) catch { e => { Console.print("${e}"); 0 } }
+  let _ = Net.connect(empty_bytes(), 1, 1000) catch { e => { Console.print("${e}"); 0 } }
+  let _ = Net.ask(local, 1, local, 1000) catch { e => { Console.print("${e}"); local } }
+  Net.write(-1, local) catch { NetFailed(_) => Console.print("not a connection"), TimedOut => () }
+  Console.print("${Random.bytes(0)} ${Random.bytes(700).byte_count()} ${Random.bytes(16) == Random.bytes(16)}")
   Console.print_error("err")
   fail Worse(3)
 }

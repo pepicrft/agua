@@ -109,7 +109,7 @@ struct Program {
 }
 
 // Services that `main` may need, because the runtime implements them.
-fn host_services() -> List<Str> { ["Console", "Files", "Clock", "Process"] }
+fn host_services() -> List<Str> { ["Console", "Files", "Clock", "Process", "Net", "Random"] }
 
 fn must<T>(found: Option<T>) -> T {
   match found {

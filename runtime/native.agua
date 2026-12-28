@@ -338,6 +338,8 @@ fn rt_show_byte(b: Int, at: Int) -> Int {
     rt_say(b, rt_ptr("\\n"))
   } else if c == 9 {
     rt_say(b, rt_ptr("\\t"))
+  } else if c == 13 {
+    rt_say(b, rt_ptr("\\r"))
   } else {
     rt_add(if c == 34 || c == 92 || c == 36 { rt_say(b, rt_ptr("\\")) } else { b }, at, 1)
   }
@@ -1055,8 +1057,14 @@ fn rt_reason(b: Int, code: Int) -> Int {
   else if code == 26 { rt_say(b, rt_ptr("Text file busy")) }
   else if code == 28 { rt_say(b, rt_ptr("No space left on device")) }
   else if code == 30 { rt_say(b, rt_ptr("Read-only file system")) }
+  else if code == 32 { rt_say(b, rt_ptr("Broken pipe")) }
   else if code == 36 { rt_say(b, rt_ptr("File name too long")) }
   else if code == 39 { rt_say(b, rt_ptr("Directory not empty")) }
+  else if code == 97 { rt_say(b, rt_ptr("Address family not supported by protocol")) }
+  else if code == 101 { rt_say(b, rt_ptr("Network is unreachable")) }
+  else if code == 104 { rt_say(b, rt_ptr("Connection reset by peer")) }
+  else if code == 111 { rt_say(b, rt_ptr("Connection refused")) }
+  else if code == 113 { rt_say(b, rt_ptr("No route to host")) }
   else { rt_show_int(rt_say(b, rt_ptr("system error ")), code) }
 }
 fn rt_open(path: Int, flags: Int, access: Int) -> Int { rt_syscall(257, -100, path + 32, flags, access, 0, 0) }
@@ -1202,6 +1210,113 @@ fn host_Clock_now_ms() -> Int {
   let ms = rt_load(time) * 1000 + rt_load(time + 8) / 1000000
   rt_give_back(time, 16)
   ms
+}
+
+// Waiting too long is reported as EAGAIN, as EINPROGRESS while connecting, or as ETIMEDOUT by the network itself.
+fn rt_net_error(code: Int, e: Int) -> Int {
+  if code == -11 || code == -115 || code == -110 {
+    rt_data(0, e, 0)
+  } else {
+    let p = rt_data(1, e, 1)
+    rt_store(p + 24, rt_reason(rt_text(0, 0), 0 - code))
+    p
+  }
+}
+// A socket connected to an address, or an error below zero. `kind` is 1 for TCP and 2 for UDP.
+fn rt_dial(kind: Int, address: Int, port: Int, timeout_ms: Int) -> Int {
+  let n = rt_load(address + 16)
+  let place = rt_alloc(32)
+  for i in 0..4 { rt_store(place + i * 8, 0) }
+  rt_store_byte(place, if n == 4 { 2 } else { 10 })
+  rt_store_byte(place + 2, bit_and(rt_shr(port, 8), 255))
+  rt_store_byte(place + 3, bit_and(port, 255))
+  rt_copy(place + (if n == 4 { 4 } else { 8 }), address + 32, n)
+  let s = if n != 4 && n != 16 { -97 } else { rt_syscall(41, if n == 4 { 2 } else { 10 }, kind + 524288, 0, 0, 0, 0) }
+  let done = if s < 0 {
+    s
+  } else {
+    let wait = rt_alloc(16)
+    let ms = if timeout_ms < 1 { 1 } else { timeout_ms }
+    rt_store(wait, ms / 1000)
+    rt_store(wait + 8, ms % 1000 * 1000)
+    let _ = rt_syscall(54, s, 1, 20, wait, 16, 0)
+    let _ = rt_syscall(54, s, 1, 21, wait, 16, 0)
+    rt_give_back(wait, 16)
+    rt_syscall(42, s, place, if n == 4 { 16 } else { 28 }, 0, 0, 0)
+  }
+  rt_give_back(place, 32)
+  rt_rel(address)
+  if done < 0 && s >= 0 { rt_close(s) }
+  if done < 0 { done } else { s }
+}
+// The flag asks for an error instead of a signal when the other side is gone.
+fn rt_send(s: Int, at: Int, n: Int) -> Int {
+  if n == 0 {
+    0
+  } else {
+    let done = rt_syscall(44, s, at, n, 16384, 0, 0)
+    if done == -4 { rt_send(s, at, n) } else if done < 0 { done } else { rt_send(s, at + done, n - done) }
+  }
+}
+fn rt_receive_some(s: Int, t: Int) -> Int {
+  let b = rt_sized(t, 0, 65536, 33 + 65536)
+  let n = rt_received(s, b + 32)
+  if n < 0 {
+    rt_rel(b)
+    n
+  } else {
+    // Its own size, since callers may keep many small ones.
+    let out = rt_text(b + 32, n)
+    rt_rel(b)
+    rt_store(out + 8, t)
+    out
+  }
+}
+fn rt_received(s: Int, at: Int) -> Int {
+  let n = rt_syscall(45, s, at, 65536, 0, 0, 0)
+  if n == -4 { rt_received(s, at) } else { n }
+}
+fn host_Net_connect(address: Int, port: Int, timeout_ms: Int, t: Int, e: Int) -> Int fails Int {
+  let s = rt_dial(1, address, port, timeout_ms)
+  if s < 0 { fail rt_net_error(s, e) }
+  s
+}
+fn host_Net_write(s: Int, data: Int, t: Int, e: Int) -> Int fails Int {
+  let done = rt_send(s, data + 32, rt_load(data + 16))
+  rt_rel(data)
+  if done < 0 { fail rt_net_error(done, e) }
+  0
+}
+fn host_Net_read(s: Int, t: Int, e: Int) -> Int fails Int {
+  let b = rt_receive_some(s, t)
+  if b < 0 { fail rt_net_error(b, e) }
+  b
+}
+fn host_Net_close(s: Int) { rt_close(s) }
+fn host_Net_ask(address: Int, port: Int, question: Int, timeout_ms: Int, t: Int, e: Int) -> Int fails Int {
+  let s = rt_dial(2, address, port, timeout_ms)
+  let sent = if s < 0 { s } else { rt_send(s, question + 32, rt_load(question + 16)) }
+  let b = if sent < 0 { sent } else { rt_receive_some(s, t) }
+  rt_rel(question)
+  if s >= 0 { rt_close(s) }
+  if b < 0 { fail rt_net_error(b, e) }
+  b
+}
+
+fn host_Random_bytes(count: Int, t: Int) -> Int {
+  let n = if count < 0 { 0 } else { count }
+  let b = rt_sized(t, n, n, 33 + n)
+  rt_fill_random(b + 32, n)
+  rt_store_byte(b + n + 32, 0)
+  b
+}
+fn rt_fill_random(at: Int, n: Int) {
+  if n > 0 {
+    let got = rt_syscall(318, at, n, 0, 0, 0, 0)
+    if got < 0 && got != -4 { rt_die(rt_reason(rt_say(rt_text(0, 0), rt_ptr("no random bytes: ")), 0 - got)) }
+    let done = if got < 0 { 0 } else { got }
+    rt_fill_random(at + done, n - done)
+  }
 }
 
 fn rt_c_size(at: Int, n: Int) -> Int { if rt_load_byte(at + n) == 0 { n } else { rt_c_size(at, n + 1) } }
