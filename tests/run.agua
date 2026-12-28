@@ -333,7 +333,8 @@ fn remote_grpc(under: Under, port: Str, secure: Str) -> Int needs Console, Files
     failed + verdict("gRPC: ${s.name}", ran.status == s.status && ran.output.starts_with(s.says), ran)
   }
   let one = "${under.folder}/away"
-  let two = "${under.folder}/here"
+  // Both are linked as `program`, a name that macOS writes into the signature.
+  let two = "${under.folder}/program"
   let there = agua(through, [worker, under.agua, "build", "tests/runtime.agua", "--optimize", "-o", one])?
   let here = agua(under, ["build", "tests/runtime.agua", "--optimize", "-o", two])?
   let same = there == Ran { status: 0, output: "ran on a remote worker\n" } && here.status == 0 && Process.run(["cmp", "-s", one, two]) == 0
