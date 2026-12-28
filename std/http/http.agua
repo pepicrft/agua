@@ -1,15 +1,14 @@
 // An HTTP/1.1 client, after RFC 9110 and 9112. `Receiving` turns bytes into a reply however they arrive, and knows nothing
-// about connections. Only `connect`, `exchange` and `fetch` use the network.
-//
-// There is no TLS yet, so `https` is refused and never sent in the clear.
+// about connections. Only the functions at the end use the network.
 
 use ascii
 use dns
+use tls
 
 pub enum Error {
   BadUrl(Str),
   BadHeader(Str),
-  NeedsTls(Str),
+  NotSecure(tls.Error),
   Lookup(dns.Error),
   Lost(NetError),
   BadReply(Str),
@@ -61,7 +60,7 @@ fn is_host(s: Str) -> Bool {
   }
 }
 
-fn host_header(u: Url) -> Str {
+pub fn host_header(u: Url) -> Str {
   let name = if u.host.split(":").len() > 1 { "[${u.host}]" } else { u.host }
   if u.port == (if u.secure { 443 } else { 80 }) { name } else { "${name}:${u.port}" }
 }
@@ -76,7 +75,9 @@ fn is_token(s: Str) -> Bool {
   }
 }
 
-// A value with a line break in it could add headers, or a whole request, that the caller never meant.
+// Whether a header is what it seems. A line break in one could add headers, or a whole request, that the caller never meant.
+pub fn is_safe(h: Header) -> Bool { is_token(h.name) && is_value(h.value) }
+
 fn is_value(s: Str) -> Bool { for i in 0..s.size() with fine = true { fine && (s.byte(i) >= 32 && s.byte(i) != 127 || s.byte(i) == 9) } }
 
 fn request_bytes(r: Request) -> Bytes fails Error {
@@ -85,7 +86,7 @@ fn request_bytes(r: Request) -> Bytes fails Error {
   let head = for h in r.headers with b = empty_bytes().push_text(first) {
     let own = ["host", "content-length", "transfer-encoding", "connection"].contains(ascii.lowercase(h.name))
     // The value may be a secret, so the error leaves it out.
-    if own || !is_token(h.name) || !is_value(h.value) { fail BadHeader(h.name) }
+    if own || !is_safe(h) { fail BadHeader(h.name) }
     b.push_text("${h.name}: ${h.value}\r\n")
   }
   let n = r.body.byte_count()
@@ -253,11 +254,31 @@ fn values(headers: List<Header>, name: Str) -> List<Str> {
 
 // ---- Using the network ----
 
-// Opens a connection for requests to one place. The caller closes it.
-pub fn connect(url: Url, timeout_ms: Int) -> Int needs Files, Net, Random fails Error {
-  if url.secure { fail NeedsTls(url.host) }
+// `session` keeps what goes over the socket secret, for `https`.
+pub struct Connection { socket: Int, session: Option<tls.Session> }
+
+// The connection as it is after the reply.
+pub struct Answer { connection: Connection, reply: Reply }
+
+// Opens a connection for requests to one place. The caller closes it. For `https`, one of `roots` has to vouch for the
+// server; `tls.system_roots` has those that this machine trusts.
+pub fn connect(url: Url, roots: List<Bytes>, timeout_ms: Int) -> Connection needs Clock, Files, Net, Random fails Error {
+  dial(url, "http/1.1", roots, timeout_ms)?
+}
+
+// The same for any protocol, whose bytes then go through `send` and `receive`.
+pub fn dial(url: Url, protocol: Str, roots: List<Bytes>, timeout_ms: Int) -> Connection needs Clock, Files, Net, Random fails Error {
   let found = dns.addresses(url.host, timeout_ms) catch { e => fail Lookup(e) }
-  try_each(found, 0, url.port, timeout_ms)?
+  let socket = try_each(found, 0, url.port, timeout_ms)?
+  if url.secure {
+    let session = tls.start(socket, url.host, [protocol], roots, timeout_ms) catch { e => {
+      Net.close(socket)
+      fail NotSecure(e)
+    } }
+    Connection { socket, session: Some(session) }
+  } else {
+    Connection { socket, session: None }
+  }
 }
 
 fn try_each(found: List<Bytes>, i: Int, port: Int, timeout_ms: Int) -> Int needs Net fails Error {
@@ -267,31 +288,67 @@ fn try_each(found: List<Bytes>, i: Int, port: Int, timeout_ms: Int) -> Int needs
   } }
 }
 
-// Sends a request and waits for the reply, whose body may have up to `limit` bytes. After a failure, the connection is of no
-// more use. `timeout_ms` covers the whole reply, so a server cannot hold on by sending a little at a time.
-pub fn exchange(connection: Int, request: Request, limit: Int, timeout_ms: Int) -> Reply needs Clock, Net fails Error {
-  Net.write(connection, request_bytes(request)?) catch { e => fail Lost(e) }
-  read_reply(connection, receiving(request.method, limit), Clock.now_ms() + timeout_ms)?
+pub fn close(c: Connection) needs Net {
+  match c.session {
+    Some(s) => tls.finish(s)
+    None => ()
+  }
+  Net.close(c.socket)
 }
 
-fn read_reply(connection: Int, r: Receiving, deadline: Int) -> Reply needs Clock, Net fails Error {
+// Sends a request and waits for the reply, whose body may have up to `limit` bytes. After a failure, the connection is of no
+// more use. `timeout_ms` covers the whole reply, so a server cannot hold on by sending a little at a time.
+pub fn exchange(connection: Connection, request: Request, limit: Int, timeout_ms: Int) -> Answer needs Clock, Net fails Error {
+  let sent = send(connection, request_bytes(request)?)?
+  read_reply(sent, receiving(request.method, limit), Clock.now_ms() + timeout_ms)?
+}
+
+pub fn send(c: Connection, data: Bytes) -> Connection needs Net fails Error {
+  match c.session {
+    Some(s) => Connection { ..c, session: Some(tls.send(s, data) catch { e => fail NotSecure(e) }) }
+    None => {
+      Net.write(c.socket, data) catch { e => fail Lost(e) }
+      c
+    }
+  }
+}
+
+pub struct Received { connection: Connection, data: Bytes }
+
+// Waits for some bytes. Nothing means that the server is done.
+pub fn receive(c: Connection, deadline: Int) -> Received needs Clock, Net fails Error {
   if Clock.now_ms() > deadline { fail Lost(TimedOut) }
-  let arrived = Net.read(connection) catch { e => fail Lost(e) }
+  match c.session {
+    Some(s) => {
+      let next = tls.receive(s, deadline) catch { e => fail NotSecure(e) }
+      Received { connection: Connection { ..c, session: Some(next.session) }, data: next.data }
+    }
+    None => Received { connection: c, data: Net.read(c.socket) catch { e => fail Lost(e) } }
+  }
+}
+
+fn read_reply(c: Connection, r: Receiving, deadline: Int) -> Answer needs Clock, Net fails Error {
+  let next = receive(c, deadline)?
+  with_arrived(next.connection, r, next.data, deadline)?
+}
+
+fn with_arrived(c: Connection, r: Receiving, arrived: Bytes, deadline: Int) -> Answer needs Clock, Net fails Error {
   if arrived.byte_count() == 0 {
-    ended(r)?
+    Answer { connection: c, reply: ended(r)? }
   } else {
     let next = received(r, arrived)?
-    if next.part == Complete { next.reply } else { read_reply(connection, next, deadline)? }
+    if next.part == Complete { Answer { connection: c, reply: next.reply } } else { read_reply(c, next, deadline)? }
   }
 }
 
 // One request on a connection of its own.
 pub fn fetch(request: Request, limit: Int, timeout_ms: Int) -> Reply needs Clock, Files, Net, Random fails Error {
-  let connection = connect(request.url, timeout_ms)?
-  let reply = exchange(connection, request, limit, timeout_ms) catch { e => {
-    Net.close(connection)
+  let roots = if request.url.secure { tls.system_roots() catch { e => fail NotSecure(e) } } else { [] }
+  let connection = connect(request.url, roots, timeout_ms)?
+  let answer = exchange(connection, request, limit, timeout_ms) catch { e => {
+    Net.close(connection.socket)
     fail e
   } }
-  Net.close(connection)
-  reply
+  close(answer.connection)
+  answer.reply
 }

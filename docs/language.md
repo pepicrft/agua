@@ -178,11 +178,20 @@ fn status(address: Str) -> Int needs Clock, Files, Net, Random fails http.Error 
 | Module | What it has |
 |---|---|
 | `ascii` | `lower(byte)`, `lowercase(text)`, `same(a, b)` which ignores capitals, `is_letter(byte)`, `is_digit(byte)`, `number(text, base) -> Option<Int>` |
+| `crypt` | `lock(key, nonce, extra, data)` and `unlock(..) -> Option<Bytes>` with ChaCha20-Poly1305; `public_key(secret)` and `agreed(secret, other) -> Option<Bytes>` with X25519; `same(a, b)` for secrets |
 | `dns` | `addresses(host, timeout_ms) -> List<Bytes>`, best one first; `address(text) -> Option<Bytes>` for one like `127.0.0.1` |
-| `hash` | `blake3(bytes) -> Bytes`, `hex(bytes) -> Str` |
-| `http` | `Url`, `Header`, `Request`, `Reply`; `parse_url(text)`, `header(headers, name) -> Option<Str>`, `fetch(request, limit, timeout_ms) -> Reply`; `connect(url, timeout_ms)` and `exchange(connection, request, limit, timeout_ms)` for several requests on one connection |
+| `hash` | `blake3`, `sha256`, `sha384`, `sha512`, all `(bytes) -> Bytes`; `hmac_sha256(key, data)`, `hex(bytes) -> Str` |
+| `http` | `Url`, `Header`, `Request`, `Reply`; `parse_url(text)`, `header(headers, name) -> Option<Str>`, `fetch(request, limit, timeout_ms) -> Reply`; `connect(url, roots, timeout_ms) -> Connection`, `exchange(connection, request, limit, timeout_ms) -> Answer` and `close(connection)` for several requests on one connection |
+| `signature` | `is_valid(key, method, data, signature) -> Bool` for RSA and ECDSA |
+| `tls` | `start(socket, host, protocols, roots, timeout_ms) -> Session`, `send(session, data)`, `receive(session, deadline)`, `finish(session)`; `system_roots()` |
+| `x509` | `server_key(chain, roots, host, now) -> signature.Key`, `from_pem(text) -> List<Bytes>` |
 
-`limit` is the most bytes a body may have. `http` speaks HTTP/1.1 without TLS, so it refuses `https` with `NeedsTls`.
+`limit` is the most bytes a body may have. A `deadline` is a time as in `Clock`. A
+`Connection` and a `Session` change with every use, so go on with the one that
+comes back. `fetch` trusts the authorities that the machine trusts.
+
+**`crypt`, `signature`, `x509` and `tls` are unaudited**: no cryptographer has looked at them. Do not rely on them for secrets
+that matter. The [design notes](design.md#how-tls-is-kept-small) say what they were tested with.
 
 A program contains only the functions it reaches, so a `use` by itself adds nothing. In a file that uses `http`,
 `http.f(..)` always means the module, also when a variable has that name.

@@ -54,7 +54,8 @@ A new feature should reuse an existing idea before adding one. Processes, for ex
   `library` has the modules of the standard library and gives their names in full. `main` is the command line.
 - `std/` is the standard library, one folder for each module, with its tests beside it. A new module also goes into
   `library_names` and `library_text` in `compiler/library.agua`, and into `own_tests` in `tests/run.agua`. Mark only what
-  callers need as `pub`, since every `pub` name is a promise.
+  callers need as `pub`, since every `pub` name is a promise. The compiler uses the modules of the compiler that builds it,
+  so run `./build.sh --seed` after changing one, before the compiler itself uses the change.
 - `runtime/` holds the prelude, the runtime of native programs in Agua, and the C runtime for `agua test`, `--optimize`
   and macOS.
 - `./build.sh` builds `build/agua` and checks that it reproduces itself. `build/agua run tests/run.agua build/agua` runs

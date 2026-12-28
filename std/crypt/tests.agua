@@ -1,0 +1,87 @@
+use ascii
+use hash
+
+fn unhex(s: Str) -> Bytes {
+  for i in 0..s.size() / 2 with b = empty_bytes() { b.push_bytes(ascii.number(s.slice(2 * i, 2 * i + 2), 16).or(0), 1) }
+}
+
+fn text(s: Str) -> Bytes { empty_bytes().push_text(s) }
+
+// The first two are from RFC 7748. The others are from a slow and simple program, with points around the modulus.
+test "X25519 matches known results" {
+  let known = [
+    ["a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4", "e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c", "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552"],
+    ["4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d", "e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493", "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957"],
+    ["38b4e652e44da7f2370d9e260e27136550a4a3a6d07f5c0c332f8b1224083fd2", "0200000000000000000000000000000000000000000000000000000000000000", "907a492668874f2a24665ebcb6641ab9c3a41470bde9bfd3907e38d65991732c"],
+    ["2b902f8911e81818f8c99d5d5d9831957504d90e945de2e8f54ee781cc75f636", "ebffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", "40a1cb1788ed026ec1d4b01bdcad80e3111653c8accd6b5301bfa9719e64d273"],
+    ["d85099095aa300165a67036f9b540d6b8f0be21124179c3dd9f73817ce6e118d", "efffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", "f5053f057169fed9bdfb17c8677368de87362141d7e7ad9f393938d72267271d"],
+    ["264aad6cb6dd210faf94acd3cf92c190237cb11f5d108cf25930263938b370a1", "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", "e9e52451122c2dbd09cf4619f64350e9321910c27be93819fcd492adb81d737a"],
+    ["b5769fa0f1483f95a90d9df2f130d60fcf04bd93f50ae69514da8c659ce2b10c", "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "37ca2369136bc0329bf4cae632d9e61bfc49f8bbd87f75168105829bb2ae6329"],
+    ["ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "a4e6ed24ec636a8ac0a1271e5866279238aaf84e58056d8f2fa8edd094ba97ae", "2c40e0e0b4798112e3743cc716f1b9b24485fbd28abde57da4a8f591ef003a7a"],
+    ["0000000000000000000000000000000000000000000000000000000000000000", "8b15442ee2db611a91bfe39469733a9247d58fa3c55018300372555fd235f118", "dbc6bbbdd772cf98cc52328c0400ee3bd96e4781ba329609c66f34ca3ce34250"],
+  ]
+  for k in known { assert hash.hex(agreed(unhex(k[0]), unhex(k[1])).or(empty_bytes())) == k[2] }
+}
+
+test "a point that makes the secret easy to guess is refused" {
+  for point in ["0000000000000000000000000000000000000000000000000000000000000000", "0100000000000000000000000000000000000000000000000000000000000000", "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"] {
+    assert agreed(unhex("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4"), unhex(point)) == None
+  }
+}
+
+test "both sides agree" {
+  let a = hash.sha256(text("a"))
+  let b = hash.sha256(text("b"))
+  assert agreed(a, public_key(b)) == agreed(b, public_key(a)) && agreed(a, public_key(b)) != None
+}
+
+struct Locked { key: Str, nonce: Str, extra: Str, size: Int, hash: Str }
+
+// The first is from RFC 8439. The others are from a slow and simple program, and end around a block.
+test "ChaCha20-Poly1305 matches known results" {
+  let tip = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+  let known = [
+    Locked { key: "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f", nonce: "070000004041424344454647", extra: "50515253c0c1c2c3c4c5c6c7", size: -1, hash: "4e54427e462f3beb69677d39865c5da8d57f603a85f7bf71368dce8ec9b9933c" },
+    Locked { key: "6d25cf734c49a1dd273e4d8fab5f5bdb8d1099ec05e8fdc7c1d734777648ab73", nonce: "bde201825045e4da32da5e96", extra: "", size: 0, hash: "97368e0983581cce8b22c037037d5ea2a721c7f4cb84cd92b90489ebcece1d3b" },
+    Locked { key: "796b9d3078e6452f2969cccdc2710c83869ecb7979fe3fa1ed672c9d538800cb", nonce: "2514a92f93791818c6ed5372", extra: "4d", size: 1, hash: "41936edbba1ffc91b372c77efbed54da61e5e519a64627586165ab53ceb9d829" },
+    Locked { key: "9caf4c24252f36175fd1e7893fdd44cfc0f9efe3272f85b1627f6ba267abb80a", nonce: "cb866e98340771fb72bd6a65", extra: "b85dfaf6aa78f773967767a7539729bd", size: 15, hash: "586b4502db4362b23d26812faf16ae2e4576f3644f5633cb1b06c378e258d02c" },
+    Locked { key: "7e84959d380d6ba667885128a658859f8416d703d065ead4b6fe43878b932b10", nonce: "d3bd3e0f658a20090b7db130", extra: "8f2b2be138faef3d25928099147eb307c7", size: 16, hash: "b78ae770254a9ba846e1f40e2d2dcd3885ddf12db42cbd987931b84c187d95df" },
+    Locked { key: "ae68c47613f68753b8a5c670231e4997ed4da9d7ea9400326051e5844633d03b", nonce: "4d28eaa374844d4b2922f17f", extra: "a60e2d01a9", size: 63, hash: "dd851074ad726a1ec5511b7e49ea4e1317ea4c59a727652297d329b61b7fcd63" },
+    Locked { key: "dfd2c115379213759014a1a71caf3547b2a62268896566ffdae11f8db2a5e5fe", nonce: "3fec82eeda5d18d7aad24c15", extra: "", size: 64, hash: "c37ed9c731ab5eeae1becbb014d8a2284cdc4523df298ab9a16e6e98b28ac42c" },
+    Locked { key: "fc0233b5a7cc0541fc01b650c2a20bc26662cb3a7a684c83b085fe495ad29d07", nonce: "c02afa114f172a9070712bc4", extra: "2e19a11b119a8066e4fb981bd8", size: 65, hash: "9adc50b0b4c9562ed042652cb9f2bb7e4e0d1f984710a8828ccc86510641c24f" },
+    Locked { key: "b39c784a1a8df262aa8a1b111d4442f505ef5204154be9d8ee7055af82b62300", nonce: "df0ba836540ab03541a252ed", extra: "df9407e90d", size: 127, hash: "b6cb30cdee58509dc03a06927245bd3a99f347470b312313fcbae6ce6bc3b4de" },
+    Locked { key: "08165178455b1e60a9cdf8fa1d6a7ab5cb9abd650f73776b14a4b2120e38f590", nonce: "01f523a1dd3fd032cf7c4cc7", extra: "f2d8c6ac45", size: 128, hash: "539f8b1577bada0e607802ec948a99ecfac4d8733d7abb4e748ea3ae38a605fb" },
+    Locked { key: "ed9b3e5613154f163e6fab4ff154245581d6e003f8b2cdf6d818f96864f10ec2", nonce: "4dbf3fecf1b3341e18ea7422", extra: "de47133fb4", size: 1000, hash: "d08ad0937981d287824ba8dee51a8debe2cc9661cd3e5db939f32b1740bedfc0" },
+  ]
+  for k in known {
+    let data = if k.size < 0 { text(tip) } else { for i in 0..k.size with b = empty_bytes() { b.push_bytes(i % 251, 1) } }
+    let locked = lock(unhex(k.key), unhex(k.nonce), unhex(k.extra), data)
+    assert hash.hex(hash.sha256(locked)) == k.hash
+    assert unlock(unhex(k.key), unhex(k.nonce), unhex(k.extra), locked) == Some(data)
+  }
+}
+
+// Sums that end just around the modulus, where one more or one less subtraction changes the result.
+test "Poly1305 matches known results at its edges" {
+  let known = [
+    ["0200000000000000000000000000000000000000000000000000000000000000", "ffffffffffffffffffffffffffffffff", "03000000000000000000000000000000"],
+    ["0100000000000000000000000000000000000000000000000000000000000000", "fffffffffffffffffffffffffffffffff0ffffffffffffffffffffffffffffff11000000000000000000000000000000", "05000000000000000000000000000000"],
+    ["0100000000000000000000000000000000000000000000000000000000000000", "fffffffffffffffffffffffffffffffffbfefefefefefefefefefefefefefefe01010101010101010101010101010101", "00000000000000000000000000000000"],
+    ["02000000000000000000000000000000ffffffffffffffffffffffffffffffff", "02000000000000000000000000000000", "03000000000000000000000000000000"],
+    ["0100000000000000000000000000000000000000000000000000000000000000", "fdffffffffffffffffffffffffffffff", "fdffffffffffffffffffffffffffffff"],
+    ["0400000000000000000000000000000005000000000000000000000000000000", "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "83000000000000000000000000000000"],
+    ["ffffff0ffcffff0ffcffff0ffcffff0fffffffffffffffffffffffffffffffff", "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "900fe32bc15fa8d7bca8efe4c7e37eb1"],
+  ]
+  for k in known { assert hash.hex(poly1305(unhex(k[0]), unhex(k[1]))) == k[2] }
+}
+
+test "changed data does not open" {
+  let key = hash.sha256(text("key"))
+  let nonce = key.copy_bytes(0, 12)
+  let locked = lock(key, nonce, text("extra"), text("some data"))
+  for i in 0..locked.byte_count() {
+    assert unlock(key, nonce, text("extra"), locked.set_bytes(i, bit_xor(locked.byte_at(i), 1), 1)) == None
+    assert unlock(key, nonce, text("extra"), locked.copy_bytes(0, i)) == None
+  }
+  assert unlock(key, nonce, text("extrb"), locked) == None && unlock(key, nonce.set_bytes(0, 0, 1), text("extra"), locked) == None
+}

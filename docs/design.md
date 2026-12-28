@@ -95,7 +95,7 @@ Messages contain the paths of files as they were given, so machines only share r
 
 The source of the modules is part of the compiler. A module that a file uses is compiled like the rest of the program, one
 function at a time, and the linker keeps what `main` reaches. `use http` alone leaves `hello` the same, byte for byte. A
-program that fetches a page is 53 KB, about half of it from the library, and needs no C library. The cache keeps the
+program that fetches a page is 185 KB, most of it TLS, and needs no C library. The cache keeps the
 compiled functions, so only the first build pays for them.
 
 What stays stable is the `pub` part of the source and not a binary interface. A binary interface would fix how values lie
@@ -114,6 +114,27 @@ Only the `Net` service touches the network, and it only moves bytes. DNS and HTT
 have arrived to what they mean, after the libraries of Blood and Rust. So tests need no server: they cut a reply at every
 byte, and `agua test` fills it with junk. A reply that two programs could read differently is refused, for example one
 that gives its length twice.
+
+## How TLS is kept small
+
+TLS is written in Agua too, since a program that links a C library for it would not be small, or the same on every target.
+**It is unaudited.** To leave less to get wrong, it offers one way to do everything: version 1.3, X25519 and
+ChaCha20-Poly1305 with SHA-256. AES is left out because in plain code it needs tables, and how long a look-up takes can give
+away a key. A server that insists on AES, on another kind of key exchange or on TLS 1.2 is refused.
+
+Code that touches secrets does not branch on them. That is how it is written, and nobody has measured it. Checking signatures
+handles nothing secret, so it is written to be plain and quick.
+
+It is tested in these ways:
+
+- 4,339 cases of [Wycheproof](https://github.com/C2SP/wycheproof) for the ciphers, X25519, RSA and ECDSA all come out right.
+- Of 9,766 chains of certificates in [x509-limbo](https://github.com/C2SP/x509-limbo), 39 come out differently. Ten are valid
+  ones that are refused, for having more than 16 certificates or a server with an odd certificate. The others are accepted
+  although they break a rule about form, such as an underscore in a name. None has a wrong name, signature or root.
+- The key schedule matches RFC 8448, and a recorded session does not open if any byte that was tried is changed.
+- A server with OpenSSL asks for new keys, for a certificate, and sends small and padded records.
+
+It does not know whether a certificate was revoked, and it does not show certificates of its own.
 
 ## How `parallel for` runs
 

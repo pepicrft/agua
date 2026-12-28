@@ -1,0 +1,453 @@
+// Checks signatures: RSA, after RFC 8017, and ECDSA on the curves P-256 and P-384, after FIPS 186-5. Nothing here is
+// secret, so unlike in `crypt`, time may depend on the numbers. It cannot make signatures.
+//
+// UNAUDITED. No cryptographer has looked at this.
+
+use hash
+
+pub enum Hash { Sha256, Sha384, Sha512 }
+pub enum Curve { P256, P384 }
+
+// The numbers of an RSA key and the coordinates of a point have their highest byte first.
+pub enum Key { Rsa(Bytes, Bytes), Point(Curve, Bytes) }
+
+// Pkcs1 and Pss are the two ways to use an RSA key. The salt of Pss is as long as the hash, as in TLS.
+pub enum Method { Pkcs1(Hash), Pss(Hash), Ecdsa(Hash) }
+
+pub fn hashed(h: Hash, data: Bytes) -> Bytes {
+  match h {
+    Sha256 => hash.sha256(data)
+    Sha384 => hash.sha384(data)
+    Sha512 => hash.sha512(data)
+  }
+}
+
+// Whether the owner of the key signed this data.
+pub fn is_valid(key: Key, method: Method, data: Bytes, signature: Bytes) -> Bool {
+  match key {
+    Rsa(n, e) => {
+      match method {
+        Pkcs1(h) => rsa_opened(n, e, signature) == pkcs1(h, hashed(h, data), bits(n))
+        Pss(h) => {
+          match rsa_opened(n, e, signature) {
+            Some(b) => is_pss(h, hashed(h, data), b, bits(n) - 1)
+            None => false
+          }
+        }
+        Ecdsa(_) => false
+      }
+    }
+    Point(curve, at) => {
+      match method {
+        Ecdsa(h) => is_ecdsa(curve_of(curve), at, hashed(h, data), signature)
+        _ => false
+      }
+    }
+  }
+}
+
+// ---- Large numbers ----
+//
+// They are lists of parts of 28 bits, lowest first, so that a sum of products fits in an `Int`. The lists of one
+// calculation have the same length.
+
+fn number(b: Bytes, parts: Int) -> List<Int> {
+  let n = b.byte_count()
+  for i in 0..parts with out = [] {
+    // 28 bits start in the middle of a byte every other time.
+    let at = i * 28 / 8
+    let some = for k in 0..5 with some = 0 { if at + k < n { some + shift_left(b.byte_at(n - 1 - at - k), 8 * k) } else { some } }
+    out.push(bit_and(shift_right(some, i * 28 % 8), 268435455))
+  }
+}
+
+fn bytes_of(x: List<Int>, count: Int) -> Bytes {
+  for i in 0..count with b = empty_bytes() {
+    let bit = (count - 1 - i) * 8
+    let at = bit / 28
+    let some = (if at < x.len() { x[at] } else { 0 }) + (if at + 1 < x.len() { shift_left(x[at + 1], 28) } else { 0 })
+    b.push_bytes(bit_and(shift_right(some, bit % 28), 255), 1)
+  }
+}
+
+// How many bits a number has, without zeros in front.
+fn bits(b: Bytes) -> Int { bits_from(b, 0) }
+
+fn bits_from(b: Bytes, i: Int) -> Int {
+  if i == b.byte_count() {
+    0
+  } else if b.byte_at(i) == 0 {
+    bits_from(b, i + 1)
+  } else {
+    let top = b.byte_at(i)
+    let size = for k in 0..8 with size = 0 { if shift_right(top, k) > 0 { k + 1 } else { size } }
+    (b.byte_count() - 1 - i) * 8 + size
+  }
+}
+
+fn zero(parts: Int) -> List<Int> { for _ in 0..parts with x = [] { x.push(0) } }
+fn one(parts: Int) -> List<Int> { zero(parts).set(0, 1) }
+
+fn is_less(a: List<Int>, b: List<Int>) -> Bool {
+  for i in 0..a.len() with less = false { if a[i] == b[i] { less } else { a[i] < b[i] } }
+}
+
+struct Sum { parts: List<Int>, carry: Int }
+
+fn sum(a: List<Int>, b: List<Int>) -> Sum {
+  for i in 0..a.len() with s = (Sum { parts: [], carry: 0 }) {
+    let x = a[i] + b[i] + s.carry
+    Sum { parts: s.parts.push(bit_and(x, 268435455)), carry: shift_right(x, 28) }
+  }
+}
+
+// `a - b`, dropping a borrow at the end.
+fn less(a: List<Int>, b: List<Int>) -> List<Int> {
+  (for i in 0..a.len() with s = (Sum { parts: [], carry: 0 }) {
+    let x = a[i] - b[i] - s.carry
+    if x < 0 { Sum { parts: s.parts.push(x + 268435456), carry: 1 } } else { Sum { parts: s.parts.push(x), carry: 0 } }
+  }).parts
+}
+
+// ---- Counting modulo an odd number, after Montgomery ----
+//
+// Numbers are kept times 2^(28 * parts), which makes a product cheap: no division. `square` turns a number into that form.
+
+struct Modulus { n: List<Int>, inverse: Int, square: List<Int>, one: List<Int> }
+
+fn modulus(n: List<Int>) -> Modulus {
+  // Each step doubles how many of the low bits are right.
+  let inverse = for _ in 0..5 with x = 1 { bit_and(x * bit_and(2 - bit_and(n[0] * x, 268435455) + 268435456, 268435455), 268435455) }
+  let size = n.len()
+  let m = Modulus { n, inverse: bit_and(268435456 - inverse, 268435455), square: [], one: [] }
+  // Doubling starts at the highest power of two that is below `n`, whose last part is not zero.
+  let top = for i in 0..28 with top = 0 { if shift_right(n[size - 1], i) > 0 { i } else { top } }
+  let first = for _ in top..28 with x = zero(size).set(size - 1, shift_left(1, top)) { plus(m, x, x) }
+  // Squaring a power of two in this form doubles the power, so a quarter of the way is enough.
+  let some = for _ in 0..7 * size with x = first { plus(m, x, x) }
+  let half = product(m, some, some)
+  let square = product(m, half, half)
+  Modulus { ..m, square, one: first }
+}
+
+fn plus(m: Modulus, a: List<Int>, b: List<Int>) -> List<Int> {
+  let s = sum(a, b)
+  if s.carry > 0 || !is_less(s.parts, m.n) { less(s.parts, m.n) } else { s.parts }
+}
+
+fn minus(m: Modulus, a: List<Int>, b: List<Int>) -> List<Int> { if is_less(a, b) { sum(less(a, b), m.n).parts } else { less(a, b) } }
+
+fn product(m: Modulus, a: List<Int>, b: List<Int>) -> List<Int> {
+  let size = a.len()
+  let done = for i in 0..size with t = zero(size + 1) {
+    let x = a[i]
+    let first = t[0] + x * b[0]
+    let u = bit_and(bit_and(first, 268435455) * m.inverse, 268435455)
+    row(t, x, b, u, m.n, 1, size, shift_right(first + u * m.n[0], 28))
+  }
+  let low = for i in 0..size with out = [] { out.push(done[i]) }
+  if done[size] > 0 || !is_less(low, m.n) { less(low, m.n) } else { low }
+}
+
+// Adds `x * b + u * n` and moves everything one part down. The lowest part is zero by the choice of `u`.
+fn row(t: List<Int>, x: Int, b: List<Int>, u: Int, n: List<Int>, j: Int, size: Int, carry: Int) -> List<Int> {
+  if j == size {
+    let top = t[size] + carry
+    t.set(size - 1, bit_and(top, 268435455)).set(size, shift_right(top, 28))
+  } else {
+    let v = t[j] + x * b[j] + u * n[j] + carry
+    row(t.set(j - 1, bit_and(v, 268435455)), x, b, u, n, j + 1, size, shift_right(v, 28))
+  }
+}
+
+fn into(m: Modulus, x: List<Int>) -> List<Int> { product(m, x, m.square) }
+fn out_of(m: Modulus, x: List<Int>) -> List<Int> { product(m, x, one(x.len())) }
+
+// `x` to a power, which has its highest byte first.
+fn power(m: Modulus, x: List<Int>, e: Bytes) -> List<Int> {
+  let size = bits(e)
+  for i in 0..size with r = m.one {
+    let double = product(m, r, r)
+    if bit_at(e, size - 1 - i) { product(m, double, x) } else { double }
+  }
+}
+
+fn bit_at(b: Bytes, i: Int) -> Bool { bit_and(shift_right(b.byte_at(b.byte_count() - 1 - i / 8), i % 8), 1) == 1 }
+
+// One over `x` for a prime modulus, which is `x` to the power of the modulus minus 2.
+fn over(m: Modulus, x: List<Int>) -> List<Int> {
+  let two = one(m.n.len()).set(0, 2)
+  power(m, x, bytes_of(less(m.n, two), (m.n.len() * 28 + 7) / 8))
+}
+
+// ---- RSA ----
+
+// What the signature has inside, in as many bytes as the key. Nothing if key or signature are out of bounds. A limit on the
+// key keeps a stranger from making this slow.
+fn rsa_opened(n: Bytes, e: Bytes, signature: Bytes) -> Option<Bytes> {
+  let size = bits(n)
+  let count = (size + 7) / 8
+  if size < 2048 || size > 8192 || !bit_at(n, 0) || bits(e) < 2 || bits(e) > 32 || !bit_at(e, 0) || signature.byte_count() != count {
+    None
+  } else {
+    let parts = (size + 27) / 28
+    let whole = number(n, parts)
+    let s = number(signature, parts)
+    if !is_less(s, whole) || bits(signature) > size {
+      None
+    } else {
+      let m = modulus(whole)
+      Some(bytes_of(out_of(m, power(m, into(m, s), e)), count))
+    }
+  }
+}
+
+fn zeros(count: Int) -> Bytes { for _ in 0..count with b = empty_bytes() { b.push_bytes(0, 1) } }
+
+// The only bytes that a signature of this hash can have inside. Comparing with them leaves nothing to read wrongly.
+fn pkcs1(h: Hash, digest: Bytes, size: Int) -> Option<Bytes> {
+  let kind = match h {
+    Sha256 => 1
+    Sha384 => 2
+    Sha512 => 3
+  }
+  let d = digest.byte_count()
+  let named = [48, 17 + d, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, kind, 5, 0, 4, d]
+  let fill = (size + 7) / 8 - 3 - named.len() - d
+  if fill < 8 {
+    None
+  } else {
+    let start = for _ in 0..fill with b = empty_bytes().push_bytes(256, 2) { b.push_bytes(255, 1) }
+    Some((for x in [0] ++ named with b = start { b.push_bytes(x, 1) }).push_all(digest))
+  }
+}
+
+// Bytes that a hash makes from a seed.
+fn mask(h: Hash, seed: Bytes, count: Int) -> Bytes {
+  let size = digest_size(h)
+  let all = for i in 0..(count + size - 1) / size with out = empty_bytes() {
+    out.push_all(hashed(h, seed.push_bytes(0, 2).push_bytes(i / 256, 1).push_bytes(i % 256, 1)))
+  }
+  all.copy_bytes(0, count)
+}
+
+fn digest_size(h: Hash) -> Int {
+  match h {
+    Sha256 => 32
+    Sha384 => 48
+    Sha512 => 64
+  }
+}
+
+fn is_pss(h: Hash, digest: Bytes, whole: Bytes, size: Int) -> Bool {
+  let d = digest_size(h)
+  let count = (size + 7) / 8
+  // The number has one bit less than the key, which can be a byte less.
+  let extra = whole.byte_count() - count
+  let b = whole.copy_bytes(extra, whole.byte_count())
+  let n = count - d - 1
+  if extra > 0 && whole.byte_at(0) != 0 || n < d + 1 || b.byte_at(count - 1) != 188 || shift_right(b.byte_at(0), 8 - (8 * count - size)) != 0 {
+    false
+  } else {
+    let inner = b.copy_bytes(n, n + d)
+    let pad = mask(h, inner, n)
+    let open = for i in 0..n with out = empty_bytes() { out.push_bytes(bit_xor(b.byte_at(i), pad.byte_at(i)), 1) }
+    let clean = open.set_bytes(0, bit_and(open.byte_at(0), shift_right(255, 8 * count - size)), 1)
+    let start = zeros(n - d - 1).push_bytes(1, 1)
+    clean.copy_bytes(0, n - d) == start && hashed(h, zeros(8).push_all(digest).push_all(clean.copy_bytes(n - d, n))) == inner
+  }
+}
+
+// ---- ECDSA ----
+
+// The curve is y² = x³ - 3x + b over the numbers modulo `p`. `g` is a point on it that comes back to itself after `n` steps.
+struct Shape { bytes: Int, p: Modulus, n: Modulus, b: List<Int>, g: Place }
+
+// The point (x / z², y / z³), with everything in Montgomery's form. If `z` is 0, it is the point at infinity.
+struct Place { x: List<Int>, y: List<Int>, z: List<Int> }
+
+fn unhex(s: Str) -> Bytes {
+  for i in 0..s.size() / 2 with b = empty_bytes() { b.push_bytes(digit(s.byte(2 * i)) * 16 + digit(s.byte(2 * i + 1)), 1) }
+}
+fn digit(c: Int) -> Int { if c < 58 { c - 48 } else { c - 87 } }
+
+fn curve_of(c: Curve) -> Shape {
+  match c {
+    P256 => shape([
+      "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff",
+      "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551",
+      "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b",
+      "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+      "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5",
+    ])
+    P384 => shape([
+      "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff",
+      "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973",
+      "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef",
+      "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7",
+      "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f",
+    ])
+  }
+}
+
+fn shape(all: List<Str>) -> Shape {
+  let bytes = all[0].size() / 2
+  let parts = (bytes * 8 + 27) / 28
+  let p = modulus(number(unhex(all[0]), parts))
+  let at = for i in 2..5 with out = [] { out.push(into(p, number(unhex(all[i]), parts))) }
+  Shape { bytes, p, n: modulus(number(unhex(all[1]), parts)), b: at[0], g: Place { x: at[1], y: at[2], z: p.one } }
+}
+
+// Two numbers that are not below zero, written in the one way that DER allows.
+fn two_numbers(b: Bytes, count: Int) -> Option<List<Bytes>> {
+  let n = b.byte_count()
+  // Up to 104 bytes for these curves, so every length fits in one byte.
+  if n < 8 || n > 127 || b.byte_at(0) != 48 || b.byte_at(1) != n - 2 {
+    None
+  } else {
+    let first = one_number(b, 2, count)
+    let r = first.or(empty_bytes())
+    if first == None {
+      None
+    } else {
+      let next = 4 + b.byte_at(3)
+      match one_number(b, next, count) {
+        Some(s) => if next + 2 + b.byte_at(next + 1) == n { Some([r, s]) } else { None }
+        None => None
+      }
+    }
+  }
+}
+
+fn one_number(b: Bytes, at: Int, count: Int) -> Option<Bytes> {
+  let n = b.byte_count()
+  if at + 3 > n || b.byte_at(at) != 2 {
+    None
+  } else {
+    let size = b.byte_at(at + 1)
+    let first = b.byte_at(at + 2)
+    if size == 0 || at + 2 + size > n || first > 127 || size > 1 && first == 0 && b.byte_at(at + 3) < 128 || size > count + 1 || size == count + 1 && first != 0 {
+      None
+    } else {
+      Some(b.copy_bytes(at + 2, at + 2 + size))
+    }
+  }
+}
+
+// The point that a key names, if it is on the curve.
+fn place_of(c: Shape, at: Bytes) -> Option<Place> {
+  if at.byte_count() != 2 * c.bytes + 1 || at.byte_at(0) != 4 {
+    None
+  } else {
+    let parts = c.p.n.len()
+    let x = number(at.copy_bytes(1, c.bytes + 1), parts)
+    let y = number(at.copy_bytes(c.bytes + 1, 2 * c.bytes + 1), parts)
+    if !is_less(x, c.p.n) || !is_less(y, c.p.n) {
+      None
+    } else {
+      let a = into(c.p, x)
+      let b = into(c.p, y)
+      let three = plus(c.p, plus(c.p, a, a), a)
+      let right = plus(c.p, minus(c.p, product(c.p, product(c.p, a, a), a), three), c.b)
+      if product(c.p, b, b) == right { Some(Place { x: a, y: b, z: c.p.one }) } else { None }
+    }
+  }
+}
+
+// Whether a key of this kind can be used at all.
+pub fn is_usable(key: Key) -> Bool {
+  match key {
+    Rsa(n, e) => bits(n) >= 2048 && bits(n) <= 8192 && bit_at(n, 0) && bits(e) >= 2 && bits(e) <= 32 && bit_at(e, 0)
+    Point(curve, at) => place_of(curve_of(curve), at) != None
+  }
+}
+
+fn twice(m: Modulus, a: Place) -> Place {
+  let d = product(m, a.z, a.z)
+  let g = product(m, a.y, a.y)
+  let b = product(m, a.x, g)
+  let part = product(m, minus(m, a.x, d), plus(m, a.x, d))
+  let alpha = plus(m, plus(m, part, part), part)
+  let b2 = plus(m, b, b)
+  let b4 = plus(m, b2, b2)
+  let x = minus(m, product(m, alpha, alpha), plus(m, b4, b4))
+  let yz = plus(m, a.y, a.z)
+  let z = minus(m, minus(m, product(m, yz, yz), g), d)
+  let g2 = product(m, g, g)
+  let g4 = plus(m, plus(m, g2, g2), plus(m, g2, g2))
+  Place { x, y: minus(m, product(m, alpha, minus(m, b4, x)), plus(m, g4, g4)), z }
+}
+
+fn joined(m: Modulus, a: Place, b: Place) -> Place {
+  let none = zero(m.n.len())
+  if a.z == none {
+    b
+  } else if b.z == none {
+    a
+  } else {
+    let az = product(m, a.z, a.z)
+    let bz = product(m, b.z, b.z)
+    let u1 = product(m, a.x, bz)
+    let u2 = product(m, b.x, az)
+    let s1 = product(m, a.y, product(m, b.z, bz))
+    let s2 = product(m, b.y, product(m, a.z, az))
+    if u1 == u2 {
+      if s1 == s2 { twice(m, a) } else { Place { x: m.one, y: m.one, z: none } }
+    } else {
+      let h = minus(m, u2, u1)
+      let r = minus(m, s2, s1)
+      let h2 = product(m, h, h)
+      let h3 = product(m, h, h2)
+      let v = product(m, u1, h2)
+      let x = minus(m, minus(m, product(m, r, r), h3), plus(m, v, v))
+      let y = minus(m, product(m, r, minus(m, v, x)), product(m, s1, h3))
+      Place { x, y, z: product(m, h, product(m, a.z, b.z)) }
+    }
+  }
+}
+
+fn is_ecdsa(c: Shape, at: Bytes, digest: Bytes, signature: Bytes) -> Bool {
+  match place_of(c, at) {
+    None => false
+    Some(key) => {
+      match two_numbers(signature, c.bytes) {
+        None => false
+        Some(rs) => {
+          let parts = c.n.n.len()
+          let r = number(rs[0], parts)
+          let s = number(rs[1], parts)
+          let none = zero(parts)
+          if r == none || s == none || !is_less(r, c.n.n) || !is_less(s, c.n.n) {
+            false
+          } else {
+            // Both orders have as many bits as whole bytes, so only the first bytes of a longer hash count.
+            let used = if digest.byte_count() > c.bytes { digest.copy_bytes(0, c.bytes) } else { digest }
+            let whole = number(used, parts)
+            let e = if is_less(whole, c.n.n) { whole } else { less(whole, c.n.n) }
+            let w = over(c.n, into(c.n, s))
+            // `w` has one factor of the form too many, which these products take away.
+            let u = bytes_of(product(c.n, e, w), c.bytes)
+            let v = bytes_of(product(c.n, r, w), c.bytes)
+            let both = joined(c.p, c.g, key)
+            let start = Place { x: c.p.one, y: c.p.one, z: none }
+            let found = for i in 0..c.bytes * 8 with p = start {
+              let bit = c.bytes * 8 - 1 - i
+              let double = twice(c.p, p)
+              if bit_at(u, bit) {
+                joined(c.p, double, if bit_at(v, bit) { both } else { c.g })
+              } else {
+                if bit_at(v, bit) { joined(c.p, double, key) } else { double }
+              }
+            }
+            if found.z == none {
+              false
+            } else {
+              let x = out_of(c.p, product(c.p, found.x, over(c.p, product(c.p, found.z, found.z))))
+              (if is_less(x, c.n.n) { x } else { less(x, c.n.n) }) == r
+            }
+          }
+        }
+      }
+    }
+  }
+}

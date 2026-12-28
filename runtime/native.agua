@@ -1241,6 +1241,9 @@ fn rt_dial(kind: Int, address: Int, port: Int, timeout_ms: Int) -> Int {
     rt_store(wait + 8, ms % 1000 * 1000)
     let _ = rt_syscall(54, s, 1, 20, wait, 16, 0)
     let _ = rt_syscall(54, s, 1, 21, wait, 16, 0)
+    // Small writes leave at once. Otherwise the second of two waits until the other side confirms the first, often 40 ms.
+    rt_store(wait, 1)
+    let _ = rt_syscall(54, s, 6, 1, wait, 4, 0)
     rt_give_back(wait, 16)
     rt_syscall(42, s, place, if n == 4 { 16 } else { 28 }, 0, 0, 0)
   }

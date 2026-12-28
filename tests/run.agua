@@ -36,7 +36,7 @@ fn verdict(name: Str, ok: Bool, ran: Ran) -> Int needs Console {
 fn has_text(whole: Str, part: Str) -> Bool { whole.split(part).len() > 1 }
 
 fn own_tests(under: Under) -> Int needs Console, Files, Process fails FileError {
-  let paths = ["tests/semantics.agua", "tests/modules.agua", "compiler", "std/ascii", "std/hash", "std/dns", "std/http", "examples/hello.agua", "examples/bank.agua", "examples/tree.agua"]
+  let paths = ["tests/semantics.agua", "tests/modules.agua", "compiler", "std/ascii", "std/hash", "std/crypt", "std/signature", "std/x509", "std/tls", "std/dns", "std/http", "examples/hello.agua", "examples/bank.agua", "examples/tree.agua"]
   for path in paths with failed = 0 {
     let ran = agua(under, ["test", path])?
     failed + verdict("agua test ${path}", ran.status == 0, ran)
@@ -225,15 +225,19 @@ fn network(under: Under) -> Int needs Console, Files, Process fails FileError {
   let status = Process.run(["sh", "-c", start, folder])
   let expected = [
     "201 0 true", "200 200000 true true", "200 0 true", "200 70005 true", "404 2 true", "http.CutOff", "http.Lost(TimedOut)", "http.Lost(TimedOut)",
-    "http.TooLarge(1000)", "http.NeedsTls(\"localhost\")", "http.Lost(NetFailed(\"Connection refused\"))", "",
+    "http.TooLarge(1000)", "http.Lost(NetFailed(\"Connection refused\"))",
+    "201 0 true", "200 200000 true true", "200 0 true", "200 70005 true", "404 2 true",
+    "http.NotSecure(tls.Untrusted(x509.NotTrusted(\"a signature is wrong or of a kind that is not known\")))",
+    "http.NotSecure(tls.Untrusted(x509.WrongHost(\"127.0.0.1\")))", "http.NotSecure(tls.BadServer(\"this is not TLS\"))", "",
   ].join("\n")
   let failed = if status != 0 {
     verdict("a server for the network checks starts", false, Ran { status, output: "" })
   } else {
     let port = Files.read("${folder}/port")?
+    let secure = Files.read("${folder}/port-tls")?
     for how in [[], ["--optimize"]] with failed = 0 {
       let built = agua(under, ["build", "tests/net.agua", "-o", "${folder}/program"] ++ how)?
-      let ran = if built.status == 0 { agua(Under { ..under, agua: "${folder}/program" }, [port])? } else { built }
+      let ran = if built.status == 0 { agua(Under { ..under, agua: "${folder}/program" }, [port, secure, "tests/tls/root.pem", "tests/tls/other.pem"])? } else { built }
       failed + verdict("talks HTTP to a server${if how == [] { "" } else { ", through clang" }}", ran == Ran { status: 0, output: expected }, ran)
     } + remote(under, "http://localhost:${port}")?
   }

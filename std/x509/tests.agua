@@ -1,0 +1,60 @@
+fn root() -> List<Bytes> { from_pem(embed "../../tests/tls/root.pem") }
+fn sent() -> List<Bytes> { from_pem(embed "../../tests/tls/server.pem") }
+
+// In 2030.
+fn then() -> Int { 1893456000 }
+
+// What is wrong, or nothing.
+fn problem(chain: List<Bytes>, roots: List<Bytes>, host: Str, now: Int) -> Str {
+  let p = checked(chain, roots, host, now) catch { e => "${e}" }
+  p
+}
+
+fn checked(chain: List<Bytes>, roots: List<Bytes>, host: Str, now: Int) -> Str fails Error {
+  let _ = server_key(chain, roots, host, now)?
+  ""
+}
+
+test "a chain leads to a root, for its own names" {
+  assert root().len() == 1 && sent().len() == 2
+  for host in ["localhost", "LocalHost", "a.agua.test"] { assert problem(sent(), root(), host, then()) == "" }
+  for host in ["agua.test", "a.b.agua.test", ".agua.test", "localhost.", "ignored", "127.0.0.1", "", "*.agua.test.org"] {
+    assert problem(sent(), root(), host, then()) == "x509.WrongHost(\"${host}\")".split("x509.")[1]
+  }
+}
+
+test "a chain needs all of its parts" {
+  let own = [sent()[0]]
+  assert problem([], root(), "localhost", then()) != ""
+  assert problem(own, root(), "localhost", then()) != ""
+  assert problem(sent(), [], "localhost", then()) != ""
+  assert problem(sent().reverse(), root(), "localhost", then()) != ""
+  // The other root has the same name and another key.
+  let other = from_pem(embed "../../tests/tls/other.pem")
+  assert problem(sent(), other, "localhost", then()) != "" && problem(sent(), other ++ root(), "localhost", then()) == ""
+  // Nobody becomes a root by being sent along.
+  assert problem(sent() ++ root(), other, "localhost", then()) != "" && problem(root(), root(), "localhost", then()) != ""
+}
+
+test "a chain is valid for some time" {
+  assert problem(sent(), root(), "localhost", 0) != "" && problem(sent(), root(), "localhost", 7000000000) != ""
+}
+
+// Every byte is either signed or part of the signature. Trying each of them would take seconds.
+test "no byte of a chain can change" {
+  let chain = sent()
+  for c in 0..chain.len() {
+    let b = chain[c]
+    let fine = parallel for k in 0..b.byte_count() / 7 { problem(chain.set(c, b.set_bytes(7 * k, bit_xor(b.byte_at(7 * k), 1), 1)), root(), "localhost", then()) == "" }
+    assert !fine.contains(true)
+  }
+}
+
+test "times" {
+  let show = for t in ["700101000000Z", "000229235959Z", "491231235959Z", "010229000000Z", "001301000000Z", "0001010000Z", "20500101000000Z", "20490101000000Z"] with out = [] {
+    let data = empty_bytes().push_text(t)
+    let seconds = time(data, Item { tag: if t.size() == 15 { 24 } else { 23 }, start: 0, at: 0, end: t.size() }, false) catch { _ => -1 }
+    out.push(seconds)
+  }
+  assert show == [0, 951868799, 2524607999, -1, -1, -1, 2524608000, -1]
+}

@@ -1,6 +1,7 @@
 # The web server for the network checks in tests/run.agua. `/secret/` needs a token, and `/damaged/` spoils data. It writes
-# its port to the file it is given, and stops after five minutes.
-import http.server, os, sys, threading, time
+# its port to the file it is given, and that of the same with TLS to one with `-tls` after its name. It stops after five
+# minutes.
+import http.server, os, ssl, sys, threading, time
 
 stored = {}
 
@@ -62,7 +63,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 threading.Timer(300, lambda: os._exit(0)).start()
-with open(sys.argv[1] + ".new", "w") as f:
-    f.write(str(server.server_port))
-os.rename(sys.argv[1] + ".new", sys.argv[1])
+secure = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+context.load_cert_chain("tests/tls/server.pem", "tests/tls/server.key")
+context.set_alpn_protocols(["http/1.1"])
+# Each connection does its handshake in its own thread, so a client that fails does not stop the server.
+secure.socket = context.wrap_socket(secure.socket, server_side=True, do_handshake_on_connect=False)
+threading.Thread(target=secure.serve_forever, daemon=True).start()
+ports = {"-tls": secure.server_port, "": server.server_port}
+for name, port in ((sys.argv[1] + end, port) for end, port in ports.items()):
+    with open(name + ".new", "w") as f:
+        f.write(str(port))
+    os.rename(name + ".new", name)
 server.serve_forever()

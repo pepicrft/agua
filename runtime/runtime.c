@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -785,6 +786,8 @@ static int dial(int kind, P address, I port, I ms) {
   struct timeval wait = {ms / 1000, ms % 1000 * 1000};
   setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof wait);
   setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &wait, sizeof wait);
+  // Small writes leave at once. Otherwise the second of two waits until the other side confirms the first, often 40 ms.
+  setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &(int){1}, sizeof(int));
   if (!connect(s, n == 4 ? (void *)&v4 : (void *)&v6, n == 4 ? sizeof v4 : sizeof v6)) return s;
   int code = errno;
   close(s);

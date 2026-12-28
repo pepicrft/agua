@@ -142,3 +142,168 @@ pub fn hex(b: Bytes) -> Str {
   }
   out.copy_text(0, out.byte_count())
 }
+
+// ---- SHA-2, after FIPS 180-4 ----
+//
+// TLS and certificates need it. For everything else, `blake3` is quicker.
+
+pub fn sha256(data: Bytes) -> Bytes
+  ensures result.byte_count() == 32
+{
+  let whole = padded(data, 64)
+  let steps = short_steps()
+  let first = [1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225]
+  let words = for b in 0..whole.byte_count() / 64 with words = first { short_block(words, steps, whole, b * 64) }
+  for w in words with out = empty_bytes() { out.push_big(w, 4) }
+}
+
+pub fn sha384(data: Bytes) -> Bytes
+  ensures result.byte_count() == 48
+{
+  let first = [
+    -3766243637369397544, 7105036623409894663, -7973340178411365097, 1526699215303891257, 7436329637833083697,
+    -8163818279084223215, -2662702644619276377, 5167115440072839076,
+  ]
+  long_hash(data, first).copy_bytes(0, 48)
+}
+
+pub fn sha512(data: Bytes) -> Bytes
+  ensures result.byte_count() == 64
+{
+  let first = [
+    7640891576956012808, -4942790177534073029, 4354685564936845355, -6534734903238641935, 5840696475078001361,
+    -7276294671716946913, 2270897969802886507, 6620516959819538809,
+  ]
+  long_hash(data, first)
+}
+
+// Proves that whoever made it knows the key.
+pub fn hmac_sha256(key: Bytes, data: Bytes) -> Bytes
+  ensures result.byte_count() == 32
+{
+  let short = if key.byte_count() > 64 { sha256(key) } else { key }
+  let inner = for i in 0..64 with b = empty_bytes() { b.push_bytes(bit_xor(if i < short.byte_count() { short.byte_at(i) } else { 0 }, 54), 1) }
+  let outer = for i in 0..64 with b = empty_bytes() { b.push_bytes(bit_xor(inner.byte_at(i), 106), 1) }
+  sha256(outer.push_all(sha256(inner.push_all(data))))
+}
+
+// Highest byte first, unlike `push_bytes` and `number_at`.
+fn push_big(b: Bytes, n: Int, width: Int) -> Bytes {
+  for i in 0..width with b = b { b.push_bytes(bit_and(shift_right(n, 8 * (width - 1 - i)), 255), 1) }
+}
+
+fn big_at(b: Bytes, at: Int, width: Int) -> Int {
+  for i in at..at + width with n = 0 { bit_or(shift_left(n, 8), b.byte_at(i)) }
+}
+
+// Fills up the last block with a 1, zeros and the number of bits.
+fn padded(data: Bytes, block: Int) -> Bytes {
+  let n = data.byte_count()
+  let end = (n + 1 + block / 8 + block - 1) / block * block
+  let filled = for _ in n + 1..end - 8 with b = data.push_bytes(128, 1) { b.push_bytes(0, 1) }
+  filled.push_big(n * 8, 8)
+}
+
+fn low(x: Int) -> Int { bit_and(x, 4294967295) }
+
+fn short_block(words: List<Int>, steps: List<Int>, data: Bytes, at: Int) -> List<Int> {
+  let start = for i in 0..16 with w = [] { w.push(big_at(data, at + 4 * i, 4)) }
+  let w = for i in 16..64 with w = start {
+    let a = w[i - 15]
+    let b = w[i - 2]
+    let one = bit_xor(bit_xor(turned(a, 7), turned(a, 18)), shift_right(a, 3))
+    let two = bit_xor(bit_xor(turned(b, 17), turned(b, 19)), shift_right(b, 10))
+    w.push(low(w[i - 16] + one + w[i - 7] + two))
+  }
+  let done = short_rounds(w, steps, 0, words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7])
+  for i in 0..8 with out = [] { out.push(low(words[i] + done[i])) }
+}
+
+fn short_rounds(
+  w: List<Int>, steps: List<Int>, i: Int, a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int,
+) -> List<Int> {
+  if i == 64 {
+    [a, b, c, d, e, f, g, h]
+  } else {
+    let mix = bit_xor(bit_xor(turned(e, 6), turned(e, 11)), turned(e, 25))
+    let one = h + mix + bit_xor(bit_and(e, f), bit_and(bit_xor(e, 4294967295), g)) + steps[i] + w[i]
+    let two = bit_xor(bit_xor(turned(a, 2), turned(a, 13)), turned(a, 22)) + bit_xor(bit_xor(bit_and(a, b), bit_and(a, c)), bit_and(b, c))
+    short_rounds(w, steps, i + 1, low(one + two), a, b, c, low(d + one), e, f, g)
+  }
+}
+
+// Adds numbers of 64 bits and drops what does not fit, which `+` would stop at.
+fn plus(a: Int, b: Int) -> Int {
+  let lower = low(a) + low(b)
+  bit_or(shift_left(shift_right(a, 32) + shift_right(b, 32) + shift_right(lower, 32), 32), low(lower))
+}
+
+fn turned_long(x: Int, by: Int) -> Int { bit_or(shift_right(x, by), shift_left(x, 64 - by)) }
+
+fn long_hash(data: Bytes, first: List<Int>) -> Bytes {
+  let whole = padded(data, 128)
+  let steps = long_steps()
+  let words = for b in 0..whole.byte_count() / 128 with words = first { long_block(words, steps, whole, b * 128) }
+  for w in words with out = empty_bytes() { out.push_big(w, 8) }
+}
+
+fn long_block(words: List<Int>, steps: List<Int>, data: Bytes, at: Int) -> List<Int> {
+  let start = for i in 0..16 with w = [] { w.push(big_at(data, at + 8 * i, 8)) }
+  let w = for i in 16..80 with w = start {
+    let a = w[i - 15]
+    let b = w[i - 2]
+    let one = bit_xor(bit_xor(turned_long(a, 1), turned_long(a, 8)), shift_right(a, 7))
+    let two = bit_xor(bit_xor(turned_long(b, 19), turned_long(b, 61)), shift_right(b, 6))
+    w.push(plus(plus(w[i - 16], one), plus(w[i - 7], two)))
+  }
+  let done = long_rounds(w, steps, 0, words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7])
+  for i in 0..8 with out = [] { out.push(plus(words[i], done[i])) }
+}
+
+fn long_rounds(
+  w: List<Int>, steps: List<Int>, i: Int, a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int,
+) -> List<Int> {
+  if i == 80 {
+    [a, b, c, d, e, f, g, h]
+  } else {
+    let mix = bit_xor(bit_xor(turned_long(e, 14), turned_long(e, 18)), turned_long(e, 41))
+    let pick = bit_xor(bit_and(e, f), bit_and(bit_xor(e, -1), g))
+    let one = plus(plus(plus(h, mix), plus(pick, steps[i])), w[i])
+    let most = bit_xor(bit_xor(bit_and(a, b), bit_and(a, c)), bit_and(b, c))
+    let two = plus(bit_xor(bit_xor(turned_long(a, 28), turned_long(a, 34)), turned_long(a, 39)), most)
+    long_rounds(w, steps, i + 1, plus(one, two), a, b, c, plus(d, one), e, f, g)
+  }
+}
+
+fn short_steps() -> List<Int> {
+  [
+    1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221, 3624381080,
+    310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580, 3835390401, 4022224774,
+    264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986, 2554220882, 2821834349, 2952996808,
+    3210313671, 3336571891, 3584528711, 113926993, 338241895, 666307205, 773529912, 1294757372, 1396182291,
+    1695183700, 1986661051, 2177026350, 2456956037, 2730485921, 2820302411, 3259730800, 3345764771, 3516065817,
+    3600352804, 4094571909, 275423344, 430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063,
+    1747873779, 1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298,
+  ]
+}
+
+fn long_steps() -> List<Int> {
+  [
+    4794697086780616226, 8158064640168781261, -5349999486874862801, -1606136188198331460, 4131703408338449720,
+    6480981068601479193, -7908458776815382629, -6116909921290321640, -2880145864133508542, 1334009975649890238,
+    2608012711638119052, 6128411473006802146, 8268148722764581231, -9160688886553864527, -7215885187991268811,
+    -4495734319001033068, -1973867731355612462, -1171420211273849373, 1135362057144423861, 2597628984639134821,
+    3308224258029322869, 5365058923640841347, 6679025012923562964, 8573033837759648693, -7476448914759557205,
+    -6327057829258317296, -5763719355590565569, -4658551843659510044, -4116276920077217854, -3051310485924567259,
+    489312712824947311, 1452737877330783856, 2861767655752347644, 3322285676063803686, 5560940570517711597,
+    5996557281743188959, 7280758554555802590, 8532644243296465576, -9096487096722542874, -7894198246740708037,
+    -6719396339535248540, -6333637450476146687, -4446306890439682159, -4076793802049405392, -3345356375505022440,
+    -2983346525034927856, -860691631967231958, 1182934255886127544, 1847814050463011016, 2177327727835720531,
+    2830643537854262169, 3796741975233480872, 4115178125766777443, 5681478168544905931, 6601373596472566643,
+    7507060721942968483, 8399075790359081724, 8693463985226723168, -8878714635349349518, -8302665154208450068,
+    -8016688836872298968, -6606660893046293015, -4685533653050689259, -4147400797238176981, -3880063495543823972,
+    -3348786107499101689, -1523767162380948706, -757361751448694408, 500013540394364858, 748580250866718886,
+    1242879168328830382, 1977374033974150939, 2944078676154940804, 3659926193048069267, 4368137639120453308,
+    4836135668995329356, 5532061633213252278, 6448918945643986474, 6902733635092675308, 7801388544844847127,
+  ]
+}

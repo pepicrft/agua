@@ -2,26 +2,53 @@
 
 use hash
 use http
+use tls
+use x509
 
 fn main() needs Clock, Console, Files, Net, Process, Random {
   let base = "http://localhost:${Process.args()[0]}"
-  let connection = http.connect(url_of(base), 5000) catch { e => trap("${e}") }
-  // One connection takes several requests, with bodies of more than one read.
   let big = for i in 0..200000 with b = empty_bytes() { b.push_bytes(i % 251, 1) }
   let name = hash.hex(hash.blake3(big))
-  Console.print(told(sent(connection, "PUT", "${base}/${name}", big)))
-  let back = sent(connection, "GET", "${base}/${name}", empty_bytes())
-  Console.print("${told(back)} ${hash.hex(hash.blake3(back.body)) == name}")
-  Console.print(told(sent(connection, "HEAD", "${base}/${name}", empty_bytes())))
-  Console.print(told(sent(connection, "GET", "${base}/chunked", empty_bytes())))
-  Console.print(told(sent(connection, "GET", "${base}/missing", empty_bytes())))
-  Net.close(connection)
+  several(base, [], name, big)
   Console.print(alone("${base}/cut"))
   Console.print(alone("${base}/slow"))
   Console.print(alone("${base}/drip"))
   Console.print(alone("${base}/${name}"))
-  Console.print(alone("https://localhost/"))
   Console.print(alone("http://127.0.0.1:1/"))
+  // The other arguments are the port of a server with TLS, and files with its authority and with another one.
+  let place = "localhost:${Process.args()[1]}"
+  let roots = x509.from_pem(Files.read(Process.args()[2]) catch { e => trap("${e}") })
+  let others = x509.from_pem(Files.read(Process.args()[3]) catch { e => trap("${e}") })
+  several("https://${place}", roots, name, big)
+  Console.print(refused("https://${place}", others))
+  Console.print(refused("https://127.0.0.1:${Process.args()[1]}", roots))
+  Console.print(refused("https://localhost:${Process.args()[0]}", roots))
+}
+
+// One connection takes several requests, with bodies of more than one read.
+fn several(base: Str, roots: List<Bytes>, name: Str, big: Bytes) needs Clock, Console, Files, Net, Random {
+  let c = http.connect(url_of(base), roots, 5000) catch { e => trap("${e}") }
+  let put = sent(c, "PUT", "${base}/${name}", big)
+  Console.print(told(put.reply))
+  let back = sent(put.connection, "GET", "${base}/${name}", empty_bytes())
+  Console.print("${told(back.reply)} ${hash.hex(hash.blake3(back.reply.body)) == name}")
+  let head = sent(back.connection, "HEAD", "${base}/${name}", empty_bytes())
+  Console.print(told(head.reply))
+  let parts = sent(head.connection, "GET", "${base}/chunked", empty_bytes())
+  Console.print(told(parts.reply))
+  let missing = sent(parts.connection, "GET", "${base}/missing", empty_bytes())
+  Console.print(told(missing.reply))
+  http.close(missing.connection)
+}
+
+fn refused(base: Str, roots: List<Bytes>) -> Str needs Clock, Files, Net, Random {
+  let problem = reached(base, roots) catch { e => "${e}" }
+  problem
+}
+
+fn reached(base: Str, roots: List<Bytes>) -> Str needs Clock, Files, Net, Random fails http.Error {
+  http.close(http.connect(url_of(base), roots, 5000)?)
+  "it was not refused"
 }
 
 fn url_of(text: Str) -> http.Url {
@@ -31,7 +58,7 @@ fn url_of(text: Str) -> http.Url {
 
 fn request(method: Str, url: Str, body: Bytes) -> http.Request { http.Request { method, url: url_of(url), headers: [], body } }
 
-fn sent(connection: Int, method: Str, url: Str, body: Bytes) -> http.Reply needs Clock, Net {
+fn sent(connection: http.Connection, method: Str, url: Str, body: Bytes) -> http.Answer needs Clock, Net {
   http.exchange(connection, request(method, url, body), 1000000, 5000) catch { e => trap("${e}") }
 }
 

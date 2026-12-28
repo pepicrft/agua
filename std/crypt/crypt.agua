@@ -1,0 +1,310 @@
+// Keeps data secret between two sides: X25519 agrees on a key, after RFC 7748, and ChaCha20-Poly1305 locks data with it,
+// after RFC 8439.
+//
+// UNAUDITED. No cryptographer has looked at this. Nothing here branches on a secret or uses one as an index, so that time
+// does not give it away, but nobody has measured that.
+
+// ---- ChaCha20-Poly1305 ----
+
+// Locks `data`. `extra` is not secret, and has to be the same when it is opened. The key has 32 bytes and the nonce 12. Using
+// a nonce twice with one key gives away both messages.
+pub fn lock(key: Bytes, nonce: Bytes, extra: Bytes, data: Bytes) -> Bytes {
+  let locked = stream(key, nonce, data)
+  locked.push_all(seal(key, nonce, extra, locked))
+}
+
+// The data, or nothing if anyone changed it.
+pub fn unlock(key: Bytes, nonce: Bytes, extra: Bytes, locked: Bytes) -> Option<Bytes> {
+  let n = locked.byte_count() - 16
+  if n < 0 {
+    None
+  } else {
+    let data = locked.copy_bytes(0, n)
+    if same(seal(key, nonce, extra, data), locked.copy_bytes(n, n + 16)) { Some(stream(key, nonce, data)) } else { None }
+  }
+}
+
+// Whether two secrets are the same. It always looks at all of them, so time does not tell how much of a guess was right.
+pub fn same(a: Bytes, b: Bytes) -> Bool {
+  if a.byte_count() != b.byte_count() {
+    false
+  } else {
+    (for i in 0..a.byte_count() with diff = 0 { bit_or(diff, bit_xor(a.byte_at(i), b.byte_at(i))) }) == 0
+  }
+}
+
+fn stream(key: Bytes, nonce: Bytes, data: Bytes) -> Bytes {
+  // These are no `requires`, since the search would never find bytes of the right size.
+  if key.byte_count() != 32 || nonce.byte_count() != 12 { trap("a key has 32 bytes and a nonce 12") }
+  let n = data.byte_count()
+  for b in 0..(n + 63) / 64 with out = empty_bytes() {
+    let pad = block(key, nonce, b + 1)
+    let at = b * 64
+    if n - at >= 64 {
+      for w in 0..16 with out = out { out.push_bytes(bit_xor(data.number_at(at + 4 * w, 4), pad.number_at(4 * w, 4)), 4) }
+    } else {
+      for i in at..n with out = out { out.push_bytes(bit_xor(data.byte_at(i), pad.byte_at(i - at)), 1) }
+    }
+  }
+}
+
+fn block(key: Bytes, nonce: Bytes, number: Int) -> Bytes {
+  let head = [1634760805, 857760878, 2036477234, 1797285236]
+  let keyed = for i in 0..8 with s = head { s.push(key.number_at(4 * i, 4)) }
+  let s = for i in 0..3 with s = keyed.push(low(number)) { s.push(nonce.number_at(4 * i, 4)) }
+  let done = rounds(10, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15])
+  for i in 0..16 with out = empty_bytes() { out.push_bytes(low(s[i] + done[i]), 4) }
+}
+
+fn low(x: Int) -> Int { bit_and(x, 4294967295) }
+fn turned(x: Int, by: Int) -> Int { bit_or(low(shift_left(x, by)), shift_right(x, 32 - by)) }
+
+// The state is a square of 32-bit words. Each pass mixes its four columns, then its four diagonals.
+fn rounds(
+  left: Int, a0: Int, a1: Int, a2: Int, a3: Int, b0: Int, b1: Int, b2: Int, b3: Int, c0: Int, c1: Int, c2: Int, c3: Int,
+  d0: Int, d1: Int, d2: Int, d3: Int,
+) -> List<Int> {
+  if left == 0 {
+    [a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, d0, d1, d2, d3]
+  } else {
+    let a0 = low(a0 + b0)
+    let d0 = turned(bit_xor(d0, a0), 16)
+    let c0 = low(c0 + d0)
+    let b0 = turned(bit_xor(b0, c0), 12)
+    let a0 = low(a0 + b0)
+    let d0 = turned(bit_xor(d0, a0), 8)
+    let c0 = low(c0 + d0)
+    let b0 = turned(bit_xor(b0, c0), 7)
+    let a1 = low(a1 + b1)
+    let d1 = turned(bit_xor(d1, a1), 16)
+    let c1 = low(c1 + d1)
+    let b1 = turned(bit_xor(b1, c1), 12)
+    let a1 = low(a1 + b1)
+    let d1 = turned(bit_xor(d1, a1), 8)
+    let c1 = low(c1 + d1)
+    let b1 = turned(bit_xor(b1, c1), 7)
+    let a2 = low(a2 + b2)
+    let d2 = turned(bit_xor(d2, a2), 16)
+    let c2 = low(c2 + d2)
+    let b2 = turned(bit_xor(b2, c2), 12)
+    let a2 = low(a2 + b2)
+    let d2 = turned(bit_xor(d2, a2), 8)
+    let c2 = low(c2 + d2)
+    let b2 = turned(bit_xor(b2, c2), 7)
+    let a3 = low(a3 + b3)
+    let d3 = turned(bit_xor(d3, a3), 16)
+    let c3 = low(c3 + d3)
+    let b3 = turned(bit_xor(b3, c3), 12)
+    let a3 = low(a3 + b3)
+    let d3 = turned(bit_xor(d3, a3), 8)
+    let c3 = low(c3 + d3)
+    let b3 = turned(bit_xor(b3, c3), 7)
+    let a0 = low(a0 + b1)
+    let d3 = turned(bit_xor(d3, a0), 16)
+    let c2 = low(c2 + d3)
+    let b1 = turned(bit_xor(b1, c2), 12)
+    let a0 = low(a0 + b1)
+    let d3 = turned(bit_xor(d3, a0), 8)
+    let c2 = low(c2 + d3)
+    let b1 = turned(bit_xor(b1, c2), 7)
+    let a1 = low(a1 + b2)
+    let d0 = turned(bit_xor(d0, a1), 16)
+    let c3 = low(c3 + d0)
+    let b2 = turned(bit_xor(b2, c3), 12)
+    let a1 = low(a1 + b2)
+    let d0 = turned(bit_xor(d0, a1), 8)
+    let c3 = low(c3 + d0)
+    let b2 = turned(bit_xor(b2, c3), 7)
+    let a2 = low(a2 + b3)
+    let d1 = turned(bit_xor(d1, a2), 16)
+    let c0 = low(c0 + d1)
+    let b3 = turned(bit_xor(b3, c0), 12)
+    let a2 = low(a2 + b3)
+    let d1 = turned(bit_xor(d1, a2), 8)
+    let c0 = low(c0 + d1)
+    let b3 = turned(bit_xor(b3, c0), 7)
+    let a3 = low(a3 + b0)
+    let d2 = turned(bit_xor(d2, a3), 16)
+    let c1 = low(c1 + d2)
+    let b0 = turned(bit_xor(b0, c1), 12)
+    let a3 = low(a3 + b0)
+    let d2 = turned(bit_xor(d2, a3), 8)
+    let c1 = low(c1 + d2)
+    let b0 = turned(bit_xor(b0, c1), 7)
+    rounds(left - 1, a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, d0, d1, d2, d3)
+  }
+}
+
+fn seal(key: Bytes, nonce: Bytes, extra: Bytes, locked: Bytes) -> Bytes {
+  let whole = filled(filled(extra).push_all(locked)).push_bytes(extra.byte_count(), 8).push_bytes(locked.byte_count(), 8)
+  poly1305(block(key, nonce, 0), whole)
+}
+
+fn filled(b: Bytes) -> Bytes { for _ in 0..(16 - b.byte_count() % 16) % 16 with b = b { b.push_bytes(0, 1) } }
+
+// A number below 2^130 in five parts of 26 bits, lowest first. Parts can be larger for a moment.
+struct Five { a: Int, b: Int, c: Int, d: Int, e: Int }
+
+fn part(x: Int) -> Int { bit_and(x, 67108863) }
+
+// 16 bytes as a number, with a bit after them if `top` is 1.
+fn parts(b: Bytes, at: Int, top: Int) -> Five {
+  Five {
+    a: part(b.number_at(at, 4)), b: part(shift_right(b.number_at(at + 3, 4), 2)), c: part(shift_right(b.number_at(at + 6, 4), 4)),
+    d: part(shift_right(b.number_at(at + 9, 4), 6)), e: shift_right(b.number_at(at + 12, 4), 8) + shift_left(top, 24),
+  }
+}
+
+// Counts modulo 2^130 - 5, so what goes over 2^130 comes back times 5.
+fn poly1305(key: Bytes, data: Bytes) -> Bytes {
+  let k = parts(key, 0, 0)
+  // The method wants some bits of the key to be zero.
+  let r = Five {
+    a: k.a, b: bit_and(k.b, 67108611), c: bit_and(k.c, 67092735), d: bit_and(k.d, 66076671), e: bit_and(k.e, 1048575),
+  }
+  let n = data.byte_count()
+  let sum = for i in 0..(n + 15) / 16 with h = (Five { a: 0, b: 0, c: 0, d: 0, e: 0 }) {
+    let p = if n - i * 16 >= 16 { parts(data, i * 16, 1) } else { parts(filled(data.copy_bytes(i * 16, n).push_bytes(1, 1)), 0, 0) }
+    times(Five { a: h.a + p.a, b: h.b + p.b, c: h.c + p.c, d: h.d + p.d, e: h.e + p.e }, r)
+  }
+  let h = carried(carried(sum))
+  // If adding 5 reaches 2^130, the number was not below the modulus, and the rest is the answer. It does both either way.
+  let a = h.a + 5
+  let b = h.b + shift_right(a, 26)
+  let c = h.c + shift_right(b, 26)
+  let d = h.d + shift_right(c, 26)
+  let e = h.e + shift_right(d, 26)
+  let new = 0 - shift_right(e, 26)
+  let a = chosen(new, h.a, part(a))
+  let b = chosen(new, h.b, part(b))
+  let c = chosen(new, h.c, part(c))
+  let d = chosen(new, h.d, part(d))
+  let e = chosen(new, h.e, part(e))
+  let one = low(bit_or(a, shift_left(b, 26))) + key.number_at(16, 4)
+  let two = low(bit_or(shift_right(b, 6), shift_left(c, 20))) + key.number_at(20, 4) + shift_right(one, 32)
+  let three = low(bit_or(shift_right(c, 12), shift_left(d, 14))) + key.number_at(24, 4) + shift_right(two, 32)
+  let four = low(bit_or(shift_right(d, 18), shift_left(e, 8))) + key.number_at(28, 4) + shift_right(three, 32)
+  empty_bytes().push_bytes(low(one), 4).push_bytes(low(two), 4).push_bytes(low(three), 4).push_bytes(low(four), 4)
+}
+
+// `old` if `new` is 0, and `other` if it is -1, without a branch.
+fn chosen(new: Int, old: Int, other: Int) -> Int { bit_xor(old, bit_and(new, bit_xor(old, other))) }
+
+fn times(h: Five, r: Five) -> Five {
+  let a = h.a * r.a + 5 * (h.b * r.e + h.c * r.d + h.d * r.c + h.e * r.b)
+  let b = h.a * r.b + h.b * r.a + 5 * (h.c * r.e + h.d * r.d + h.e * r.c)
+  let c = h.a * r.c + h.b * r.b + h.c * r.a + 5 * (h.d * r.e + h.e * r.d)
+  let d = h.a * r.d + h.b * r.c + h.c * r.b + h.d * r.a + 5 * (h.e * r.e)
+  let e = h.a * r.e + h.b * r.d + h.c * r.c + h.d * r.b + h.e * r.a
+  carried(Five { a, b, c, d, e })
+}
+
+fn carried(h: Five) -> Five {
+  let b = h.b + shift_right(h.a, 26)
+  let c = h.c + shift_right(b, 26)
+  let d = h.d + shift_right(c, 26)
+  let e = h.e + shift_right(d, 26)
+  let a = part(h.a) + 5 * shift_right(e, 26)
+  Five { a: part(a), b: part(b) + shift_right(a, 26), c: part(c), d: part(d), e: part(e) }
+}
+
+// ---- X25519, in the way of TweetNaCl ----
+//
+// Numbers modulo 2^255 - 19 are 16 parts of 16 bits, lowest first. Between steps, parts can be larger, or below zero.
+
+// What a secret of 32 random bytes shows to the other side.
+pub fn public_key(secret: Bytes) -> Bytes {
+  ladder(secret, for i in 0..32 with b = empty_bytes() { b.push_bytes(if i == 0 { 9 } else { 0 }, 1) })
+}
+
+// The secret that both sides end up with. Nothing if the other side sent a point that makes it easy to guess.
+pub fn agreed(secret: Bytes, other: Bytes) -> Option<Bytes> {
+  let shared = ladder(secret, other)
+  if same(shared, for _ in 0..32 with b = empty_bytes() { b.push_bytes(0, 1) }) { None } else { Some(shared) }
+}
+
+fn small(n: Int) -> List<Int> { for i in 0..16 with x = [] { x.push(if i == 0 { n } else { 0 }) } }
+
+struct Points { a: List<Int>, b: List<Int>, c: List<Int>, d: List<Int> }
+
+fn ladder(secret: Bytes, other: Bytes) -> Bytes {
+  if secret.byte_count() != 32 || other.byte_count() != 32 { trap("X25519 takes 32 bytes from each side") }
+  let first = bit_and(secret.byte_at(0), 248)
+  let last = bit_or(bit_and(secret.byte_at(31), 127), 64)
+  let k = secret.set_bytes(0, first, 1).set_bytes(31, last, 1)
+  let raw = for i in 0..16 with x = [] { x.push(other.number_at(2 * i, 2)) }
+  let x = raw.set(15, bit_and(raw[15], 32767))
+  let start = Points { a: small(1), b: x, c: small(0), d: small(1) }
+  let done = for i in 0..255 with p = start {
+    let at = 254 - i
+    let bit = bit_and(shift_right(k.byte_at(at / 8), at % 8), 1)
+    let s = swapped(bit, p)
+    let e = add(s.a, s.c)
+    let a = sub(s.a, s.c)
+    let c = add(s.b, s.d)
+    let b = sub(s.b, s.d)
+    let d = mul(e, e)
+    let f = mul(a, a)
+    let a = mul(c, a)
+    let c = mul(b, e)
+    let e = add(a, c)
+    let a = sub(a, c)
+    let b = mul(a, a)
+    let c = sub(d, f)
+    let a = add(mul(c, small(121665)), d)
+    swapped(bit, Points { a: mul(d, f), b: mul(e, e), c: mul(c, a), d: mul(b, x) })
+  }
+  packed(mul(done.a, inverse(done.c)))
+}
+
+// Exchanges `a` with `b` and `c` with `d` if `bit` is 1, and does the same work if it is 0.
+fn swapped(bit: Int, p: Points) -> Points {
+  let new = 0 - bit
+  Points { a: mixed(new, p.a, p.b), b: mixed(new, p.b, p.a), c: mixed(new, p.c, p.d), d: mixed(new, p.d, p.c) }
+}
+
+fn mixed(new: Int, old: List<Int>, other: List<Int>) -> List<Int> { for i in 0..16 with out = [] { out.push(chosen(new, old[i], other[i])) } }
+fn add(a: List<Int>, b: List<Int>) -> List<Int> { for i in 0..16 with out = [] { out.push(a[i] + b[i]) } }
+fn sub(a: List<Int>, b: List<Int>) -> List<Int> { for i in 0..16 with out = [] { out.push(a[i] - b[i]) } }
+
+fn mul(a: List<Int>, b: List<Int>) -> List<Int> {
+  let zero = for _ in 0..31 with t = [] { t.push(0) }
+  let all = for i in 0..16 with t = zero {
+    let n = a[i]
+    for j in 0..16 with t = t { t.set(i + j, t[i + j] + n * b[j]) }
+  }
+  // 2^256 is 38 more than twice the modulus.
+  settled(settled(for i in 0..16 with out = [] { out.push(all[i] + (if i < 15 { 38 * all[i + 16] } else { 0 })) }))
+}
+
+// Moves what is over 16 bits to the next part. A shift of a number below zero has to round down.
+fn settled(x: List<Int>) -> List<Int> {
+  for i in 0..16 with x = x {
+    let over = shift_right(x[i] + 4611686018427387904, 16) - 70368744177664
+    let kept = x.set(i, x[i] - over * 65536)
+    if i < 15 { kept.set(i + 1, kept[i + 1] + over) } else { kept.set(0, kept[0] + 38 * over) }
+  }
+}
+
+// One over `x`, which is `x` to the power of 2^255 - 21.
+fn inverse(x: List<Int>) -> List<Int> {
+  for i in 0..254 with c = x {
+    let square = mul(c, c)
+    if i == 251 || i == 249 { square } else { mul(square, x) }
+  }
+}
+
+fn packed(x: List<Int>) -> Bytes {
+  let whole = settled(settled(settled(x)))
+  // At most twice the modulus is left to take away.
+  let done = for _ in 0..2 with t = whole {
+    let less = for i in 0..16 with m = [] {
+      let borrow = if i == 0 { 0 } else { bit_and(shift_right(m[i - 1] + 4611686018427387904, 16) - 70368744177664, 1) }
+      let kept = if i == 0 { m } else { m.set(i - 1, bit_and(m[i - 1], 65535)) }
+      kept.push(t[i] - (if i == 0 { 65517 } else if i == 15 { 32767 } else { 65535 }) - borrow)
+    }
+    let under = bit_and(shift_right(less[15], 16), 1)
+    mixed(under - 1, t, less.set(15, bit_and(less[15], 65535)))
+  }
+  for part in done with out = empty_bytes() { out.push_bytes(part, 2) }
+}

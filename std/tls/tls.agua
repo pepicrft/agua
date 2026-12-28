@@ -1,0 +1,410 @@
+// The client side of TLS 1.3, after RFC 8446. It offers one way to do everything: X25519 to agree on a key and
+// ChaCha20-Poly1305 with SHA-256 to use it. Older versions, resuming and early data are left out on purpose.
+//
+// UNAUDITED. No cryptographer has looked at this. Do not rely on it for secrets that matter.
+
+use crypt
+use dns
+use hash
+use signature
+use x509
+
+pub enum Error {
+  Untrusted(x509.Error),
+  NoRoots, // this machine has no list of authorities where others have it
+  TooOld, // the server does not speak TLS 1.3
+  Refused(Int), // the server gave up, with this alert
+  BadServer(Str),
+  CutOff, // the connection ended without saying so, as it does if someone cuts it
+  Lost(NetError),
+}
+
+// One direction: `secret` makes the next keys, and `count` how many records used this one.
+struct Lane { secret: Bytes, key: Bytes, start: Bytes, count: Int }
+
+// A connection that only the two sides can read. Every operation returns the next state of it, and the old one is of no more
+// use. `arrived` has bytes from the network, and `part` the start of a message.
+pub struct Session { socket: Int, ours: Lane, theirs: Lane, arrived: Bytes, part: Bytes, protocol: Str }
+
+pub struct Received { session: Session, data: Bytes }
+
+// The authorities that this machine trusts, from where Debian, Fedora, Alpine and macOS keep them.
+pub fn system_roots() -> List<Bytes> needs Files fails Error {
+  let places = ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem"]
+  let text = for p in places with text = "" {
+    if text != "" {
+      text
+    } else {
+      let read = Files.read(p) catch { _ => "" }
+      read
+    }
+  }
+  let all = x509.from_pem(text)
+  if all == [] { fail NoRoots }
+  all
+}
+
+// ---- Keys ----
+
+// Bytes for one purpose, which say nothing about the secret or about those for other purposes. At most 32.
+fn derived(secret: Bytes, label: Str, context: Bytes, size: Int) -> Bytes {
+  let name = "tls13 ${label}"
+  let start = empty_bytes().push_bytes(0, 1).push_bytes(size, 1).push_bytes(name.size(), 1).push_text(name)
+  let info = start.push_bytes(context.byte_count(), 1).push_all(context).push_bytes(1, 1)
+  hash.hmac_sha256(secret, info).copy_bytes(0, size)
+}
+
+fn zeros(n: Int) -> Bytes { for _ in 0..n with b = empty_bytes() { b.push_bytes(0, 1) } }
+
+fn lane(secret: Bytes) -> Lane { Lane { secret, key: derived(secret, "key", empty_bytes(), 32), start: derived(secret, "iv", empty_bytes(), 12), count: 0 } }
+fn next_lane(l: Lane) -> Lane { lane(derived(l.secret, "traffic upd", empty_bytes(), 32)) }
+
+// No two records of a lane have the same.
+fn nonce(l: Lane) -> Bytes {
+  for i in 0..8 with n = l.start { n.set_bytes(4 + i, bit_xor(n.byte_at(4 + i), bit_and(shift_right(l.count, 56 - 8 * i), 255)), 1) }
+}
+
+struct Secrets { client: Bytes, server: Bytes, next: Bytes }
+
+fn handshake_secrets(shared: Bytes, seen: Bytes) -> Secrets {
+  let nothing = hash.sha256(empty_bytes())
+  let early = hash.hmac_sha256(zeros(32), zeros(32))
+  let main = hash.hmac_sha256(derived(early, "derived", nothing, 32), shared)
+  let next = hash.hmac_sha256(derived(main, "derived", nothing, 32), zeros(32))
+  Secrets { client: derived(main, "c hs traffic", seen, 32), server: derived(main, "s hs traffic", seen, 32), next }
+}
+
+// ---- Records ----
+
+fn push_big(b: Bytes, n: Int, width: Int) -> Bytes {
+  for i in 0..width with b = b { b.push_bytes(bit_and(shift_right(n, 8 * (width - 1 - i)), 255), 1) }
+}
+fn big_at(b: Bytes, at: Int, width: Int) -> Int { for i in at..at + width with n = 0 { n * 256 + b.byte_at(i) } }
+
+// `kind` is 20 for a change that means nothing any more, 21 for an alert, 22 for a handshake and 23 for data.
+fn plain_record(kind: Int, data: Bytes) -> Bytes { empty_bytes().push_big(kind, 1).push_big(771, 2).push_big(data.byte_count(), 2).push_all(data) }
+
+struct Sent { lane: Lane, bytes: Bytes }
+
+// Data of any size, in as many records as it takes. The real kind is locked with it.
+fn locked(l: Lane, kind: Int, data: Bytes) -> Sent {
+  let n = data.byte_count()
+  for i in 0..(if n == 0 { 1 } else { (n + 16383) / 16384 }) with s = (Sent { lane: l, bytes: empty_bytes() }) {
+    let end = if (i + 1) * 16384 < n { (i + 1) * 16384 } else { n }
+    let inside = data.copy_bytes(i * 16384, end).push_bytes(kind, 1)
+    let head = empty_bytes().push_big(23, 1).push_big(771, 2).push_big(inside.byte_count() + 16, 2)
+    let bytes = s.bytes.push_all(head).push_all(crypt.lock(s.lane.key, nonce(s.lane), head, inside))
+    Sent { lane: Lane { ..s.lane, count: s.lane.count + 1 }, bytes }
+  }
+}
+
+struct Record { kind: Int, data: Bytes }
+
+// What is in a record that is locked.
+fn opened(l: Lane, head: Bytes, data: Bytes) -> Record fails Error {
+  let inside = match crypt.unlock(l.key, nonce(l), head, data) {
+    Some(b) => b
+    None => fail BadServer("a record was changed on the way")
+  }
+  let size = filled_size(inside, inside.byte_count())
+  if size == 0 { fail BadServer("a record has no kind") }
+  if size > 16385 { fail BadServer("a record is too long") }
+  Record { kind: inside.byte_at(size - 1), data: inside.copy_bytes(0, size - 1) }
+}
+
+// Zeros at the end only hide how long the data is.
+fn filled_size(b: Bytes, n: Int) -> Int { if n > 0 && b.byte_at(n - 1) == 0 { filled_size(b, n - 1) } else { n } }
+
+struct Reading { arrived: Bytes, record: Record, head: Bytes }
+
+// The next record as it is on the wire.
+fn next_record(socket: Int, arrived: Bytes, deadline: Int) -> Reading needs Clock, Net fails Error {
+  let n = arrived.byte_count()
+  let size = if n < 5 { 0 } else { big_at(arrived, 3, 2) }
+  // This also notices a server that speaks something else.
+  if n >= 5 && (arrived.byte_at(0) < 20 || arrived.byte_at(0) > 23 || arrived.byte_at(1) != 3 || size > 16640) { fail BadServer("this is not TLS") }
+  if n >= 5 && n >= 5 + size {
+    let record = Record { kind: arrived.byte_at(0), data: arrived.copy_bytes(5, 5 + size) }
+    Reading { arrived: arrived.copy_bytes(5 + size, n), record, head: arrived.copy_bytes(0, 5) }
+  } else {
+    if Clock.now_ms() > deadline { fail Lost(TimedOut) }
+    let more = Net.read(socket) catch { e => fail Lost(e) }
+    if more.byte_count() == 0 { fail CutOff }
+    next_record(socket, arrived.push_all(more), deadline)?
+  }
+}
+
+fn alerted(data: Bytes) -> Error { if data.byte_count() == 2 { Refused(data.byte_at(1)) } else { BadServer("it sent a wrong alert") } }
+
+// ---- Reading messages ----
+
+// A list with its size in front, which fills the bytes from `at` to `end` or leaves some for others.
+fn sized(b: Bytes, at: Int, width: Int, end: Int) -> Bytes fails Error {
+  if at + width > end { fail BadServer("a message is too short") }
+  let size = big_at(b, at, width)
+  if at + width + size > end { fail BadServer("a message is too short") }
+  b.copy_bytes(at + width, at + width + size)
+}
+
+struct Extension { id: Int, data: Bytes }
+
+fn extensions(b: Bytes, at: Int, out: List<Extension>) -> List<Extension> fails Error {
+  if at == b.byte_count() {
+    out
+  } else {
+    let data = sized(b, at + 2, 2, b.byte_count())?
+    let id = big_at(b, at, 2)
+    for e in out { if e.id == id { fail BadServer("a message has an extension twice") } }
+    extensions(b, at + 4 + data.byte_count(), out.push(Extension { id, data }))?
+  }
+}
+
+// The key that the server shows in its first message.
+fn server_share(m: Bytes, session: Bytes) -> Bytes fails Error {
+  let n = m.byte_count()
+  if n < 72 || big_at(m, 4, 2) != 771 { fail TooOld }
+  // This is how a server asks for another kind of key, and there is none.
+  if hash.hex(m.copy_bytes(6, 38)) == "cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c" { fail BadServer("it does not know X25519") }
+  let echo = sized(m, 38, 1, n)?
+  let at = 39 + echo.byte_count()
+  let list = sized(m, at + 3, 2, n)?
+  if at + 5 + list.byte_count() != n { fail BadServer("its first message is too long") }
+  let all = extensions(list, 0, [])?
+  let version = for e in all with v = 0 { if e.id == 43 && e.data.byte_count() == 2 { big_at(e.data, 0, 2) } else { v } }
+  if version != 772 { fail TooOld }
+  if echo != session || big_at(m, at, 3) != 1245952 { fail BadServer("it chose something that was not offered") }
+  let share = for e in all with share = empty_bytes() {
+    if e.id != 43 && e.id != 51 { fail BadServer("it answered something that was not asked") }
+    if e.id == 51 && e.data.byte_count() == 36 && big_at(e.data, 0, 4) == 1900576 { e.data.copy_bytes(4, 36) } else { share }
+  }
+  if share.byte_count() != 32 { fail BadServer("it shows no key") }
+  share
+}
+
+// The protocol that the server chose out of those offered, or nothing.
+fn chosen_protocol(m: Bytes, offered: List<Str>) -> Str fails Error {
+  let list = sized(m, 4, 2, m.byte_count())?
+  if list.byte_count() + 6 != m.byte_count() { fail BadServer("a message is too long") }
+  for e in extensions(list, 0, [])? with chosen = "" {
+    match e.id {
+      16 => {
+        let names = sized(e.data, 0, 2, e.data.byte_count())?
+        let name = sized(names, 0, 1, names.byte_count())?
+        for p in offered with found = "" { if empty_bytes().push_text(p) == name && names.byte_count() == p.size() + 1 && e.data.byte_count() == p.size() + 3 { p } else { found } }
+      }
+      0 => chosen
+      10 => chosen
+      _ => fail BadServer("it answered something that was not asked")
+    }
+  }
+}
+
+fn certificates(m: Bytes) -> List<Bytes> fails Error {
+  // Nobody asked for the first list, which would name a request.
+  if m.byte_count() < 8 || m.byte_at(4) != 0 { fail BadServer("its certificates are for something else") }
+  let list = sized(m, 5, 3, m.byte_count())?
+  if list.byte_count() + 8 != m.byte_count() { fail BadServer("a message is too long") }
+  each_certificate(list, 0, [])?
+}
+
+fn each_certificate(list: Bytes, at: Int, out: List<Bytes>) -> List<Bytes> fails Error {
+  if at == list.byte_count() {
+    out
+  } else {
+    let one = sized(list, at, 3, list.byte_count())?
+    let more = sized(list, at + 3 + one.byte_count(), 2, list.byte_count())?
+    each_certificate(list, at + 5 + one.byte_count() + more.byte_count(), out.push(one))?
+  }
+}
+
+// Whether the server has the key of its certificate: it has to sign everything that was said so far.
+fn is_signed(m: Bytes, key: signature.Key, seen: Bytes) -> Bool fails Error {
+  if m.byte_count() < 8 { fail BadServer("a message is too short") }
+  let signed = sized(m, 6, 2, m.byte_count())?
+  let text = (for _ in 0..64 with b = empty_bytes() { b.push_bytes(32, 1) }).push_text("TLS 1.3, server CertificateVerify").push_bytes(0, 1).push_all(seen)
+  let method = match key {
+    signature.Rsa(_, _) => match big_at(m, 4, 2) {
+      2052 => Some(signature.Pss(signature.Sha256))
+      2053 => Some(signature.Pss(signature.Sha384))
+      2054 => Some(signature.Pss(signature.Sha512))
+      _ => None
+    }
+    signature.Point(signature.P256, _) => if big_at(m, 4, 2) == 1027 { Some(signature.Ecdsa(signature.Sha256)) } else { None }
+    signature.Point(signature.P384, _) => if big_at(m, 4, 2) == 1283 { Some(signature.Ecdsa(signature.Sha384)) } else { None }
+  }
+  match method {
+    Some(how) => signed.byte_count() + 8 == m.byte_count() && signature.is_valid(key, how, text, signed)
+    None => false
+  }
+}
+
+// ---- The handshake ----
+
+fn message(kind: Int, data: Bytes) -> Bytes { empty_bytes().push_big(kind, 1).push_big(data.byte_count(), 3).push_all(data) }
+fn extension(b: Bytes, id: Int, data: Bytes) -> Bytes { b.push_big(id, 2).push_big(data.byte_count(), 2).push_all(data) }
+fn numbers(all: List<Int>) -> Bytes { for n in all with b = empty_bytes() { b.push_big(n, 2) } }
+fn with_size(b: Bytes, width: Int) -> Bytes { empty_bytes().push_big(b.byte_count(), width).push_all(b) }
+
+fn hello(random: Bytes, session: Bytes, share: Bytes, host: Str, protocols: List<Str>) -> Bytes {
+  let name = empty_bytes().push_big(0, 1).push_all(with_size(empty_bytes().push_text(host), 2))
+  // An address is no name that a server could choose a certificate by.
+  let named = if dns.address(host) == None { extension(empty_bytes(), 0, with_size(name, 2)) } else { empty_bytes() }
+  // How the server may sign, and after those, how others may have signed its certificates.
+  let ways = with_size(numbers([1027, 1283, 2052, 2053, 2054, 1025, 1281, 1537]), 2)
+  let keyed = named.extension(10, with_size(numbers([29]), 2)).extension(13, ways).extension(43, with_size(numbers([772]), 1))
+  let shared = keyed.extension(51, with_size(numbers([29]).push_all(with_size(share, 2)), 2))
+  let list = for p in protocols with b = empty_bytes() { b.push_all(with_size(empty_bytes().push_text(p), 1)) }
+  let all = if protocols == [] { shared } else { shared.extension(16, with_size(list, 2)) }
+  let start = numbers([771]).push_all(random).push_all(with_size(session, 1))
+  message(1, start.push_all(with_size(numbers([4867]), 2)).push_bytes(1, 2).push_all(with_size(all, 2)))
+}
+
+struct Talking { socket: Int, deadline: Int, arrived: Bytes, part: Bytes, lane: Option<Lane> }
+struct Heard { t: Talking, message: Bytes }
+
+// The next message of the handshake, which can be in many records, or share one with others.
+fn heard(t: Talking) -> Heard needs Clock, Net fails Error {
+  let n = t.part.byte_count()
+  let size = if n < 4 { 0 } else { big_at(t.part, 1, 3) + 4 }
+  // A chain of certificates is the longest, and usually has 3 to 5 KB.
+  if size > 131072 { fail BadServer("a message is too long") }
+  if n >= 4 && n >= size {
+    Heard { t: Talking { ..t, part: t.part.copy_bytes(size, n) }, message: t.part.copy_bytes(0, size) }
+  } else {
+    let r = next_record(t.socket, t.arrived, t.deadline)?
+    let next = Talking { ..t, arrived: r.arrived }
+    match t.lane {
+      None => {
+        if r.record.kind == 21 { fail alerted(r.record.data) }
+        if r.record.kind != 22 || r.record.data.byte_count() == 0 || r.record.data.byte_count() > 16384 { fail BadServer("it did not start with a handshake") }
+        heard(Talking { ..next, part: t.part.push_all(r.record.data) })?
+      }
+      Some(lane) => {
+        if r.record.kind == 20 && r.record.data == empty_bytes().push_bytes(1, 1) && n == 0 {
+          // Servers send this to look like TLS 1.2 to machines in between.
+          heard(next)?
+        } else {
+          if r.record.kind != 23 { fail BadServer("it did not lock a record") }
+          let inside = opened(lane, r.head, r.record.data)?
+          if inside.kind == 21 { fail alerted(inside.data) }
+          if inside.kind != 22 || inside.data.byte_count() == 0 { fail BadServer("it did not finish the handshake") }
+          heard(Talking { ..next, part: t.part.push_all(inside.data), lane: Some(Lane { ..lane, count: lane.count + 1 }) })?
+        }
+      }
+    }
+  }
+}
+
+fn heard_kind(t: Talking, kind: Int) -> Heard needs Clock, Net fails Error {
+  let h = heard(t)?
+  if h.message.byte_at(0) != kind { fail BadServer("it sent message ${h.message.byte_at(0)} instead of ${kind}") }
+  h
+}
+
+fn written(socket: Int, data: Bytes) needs Net fails Error { Net.write(socket, data) catch { e => fail Lost(e) } }
+
+// Makes a connection secret, and makes sure that it leads to `host`. The server may pick one of `protocols`, such as
+// `http/1.1`, best one first. The socket stays with the caller if this fails.
+pub fn start(socket: Int, host: Str, protocols: List<Str>, roots: List<Bytes>, timeout_ms: Int) -> Session needs Clock, Net, Random fails Error {
+  let now = Clock.now_ms()
+  let secret = Random.bytes(32)
+  let id = Random.bytes(32)
+  let first = hello(Random.bytes(32), id, crypt.public_key(secret), host, protocols)
+  written(socket, plain_record(22, first))?
+  let h = heard_kind(Talking { socket, deadline: now + timeout_ms, arrived: empty_bytes(), part: empty_bytes(), lane: None }, 2)?
+  // New keys start with a new record.
+  if h.t.part.byte_count() > 0 { fail BadServer("it sent too much before its keys") }
+  let shared = match crypt.agreed(secret, server_share(h.message, id)?) {
+    Some(s) => s
+    None => fail BadServer("its key is not safe")
+  }
+  let seen = first.push_all(h.message)
+  let secrets = handshake_secrets(shared, hash.sha256(seen))
+  let settings = heard_kind(Talking { ..h.t, lane: Some(lane(secrets.server)) }, 8)?
+  let protocol = chosen_protocol(settings.message, protocols)?
+  let seen = seen.push_all(settings.message)
+  let next = heard(settings.t)?
+  // The server may ask who this is. The answer is that there is no certificate.
+  let is_asked = next.message.byte_at(0) == 13
+  let context = if is_asked { sized(next.message, 4, 1, next.message.byte_count())? } else { empty_bytes() }
+  let seen = if is_asked { seen.push_all(next.message) } else { seen }
+  let shown = if is_asked { heard_kind(next.t, 11)? } else { next }
+  if shown.message.byte_at(0) != 11 { fail BadServer("it did not show a certificate") }
+  let key = x509.server_key(certificates(shown.message)?, roots, host, now / 1000) catch { e => fail Untrusted(e) }
+  let seen = seen.push_all(shown.message)
+  let signed = heard_kind(shown.t, 15)?
+  if !is_signed(signed.message, key, hash.sha256(seen))? { fail BadServer("it does not have the key of its certificate") }
+  let seen = seen.push_all(signed.message)
+  let last = heard_kind(signed.t, 20)?
+  if !crypt.same(last.message.copy_bytes(4, last.message.byte_count()), finished(secrets.server, seen)) { fail BadServer("the handshake was changed on the way") }
+  if last.t.part.byte_count() > 0 { fail BadServer("it sent too much before its keys") }
+  let seen = seen.push_all(last.message)
+  let whole = hash.sha256(seen)
+  let none = if is_asked { message(11, with_size(context, 1).push_all(zeros(3))) } else { empty_bytes() }
+  let answer = none.push_all(message(20, finished(secrets.client, seen.push_all(none))))
+  written(socket, plain_record(20, empty_bytes().push_bytes(1, 1)).push_all(locked(lane(secrets.client), 22, answer).bytes))?
+  Session {
+    socket, ours: lane(derived(secrets.next, "c ap traffic", whole, 32)), theirs: lane(derived(secrets.next, "s ap traffic", whole, 32)),
+    arrived: last.t.arrived, part: empty_bytes(), protocol,
+  }
+}
+
+fn finished(secret: Bytes, seen: Bytes) -> Bytes { hash.hmac_sha256(derived(secret, "finished", empty_bytes(), 32), hash.sha256(seen)) }
+
+// ---- Using it ----
+
+pub fn send(s: Session, data: Bytes) -> Session needs Net fails Error {
+  let sent = locked(s.ours, 23, data)
+  written(s.socket, sent.bytes)?
+  Session { ..s, ours: sent.lane }
+}
+
+// What the server sent, after waiting for some of it until `deadline`, a time as in `Clock`. Nothing means that it is done.
+pub fn receive(s: Session, deadline: Int) -> Received needs Clock, Net fails Error {
+  let r = next_record(s.socket, s.arrived, deadline)?
+  if r.record.kind != 23 { fail BadServer("it did not lock a record") }
+  let inside = opened(s.theirs, r.head, r.record.data)?
+  let next = Session { ..s, arrived: r.arrived, theirs: Lane { ..s.theirs, count: s.theirs.count + 1 } }
+  if s.part.byte_count() > 0 && inside.kind != 22 { fail BadServer("it did not finish a message") }
+  match inside.kind {
+    23 => if inside.data.byte_count() == 0 { receive(next, deadline)? } else { Received { session: next, data: inside.data } }
+    22 => {
+      if inside.data.byte_count() == 0 { fail BadServer("a message is empty") }
+      receive(noted(Session { ..next, part: s.part.push_all(inside.data) })?, deadline)?
+    }
+    21 => {
+      if inside.data != empty_bytes().push_bytes(1, 2) && (inside.data.byte_count() != 2 || inside.data.byte_at(1) != 0) { fail alerted(inside.data) }
+      Received { session: next, data: empty_bytes() }
+    }
+    _ => fail BadServer("a record is of an unknown kind")
+  }
+}
+
+// Messages after the handshake: tickets for a next time, which are not used, and new keys.
+fn noted(s: Session) -> Session needs Net fails Error {
+  let n = s.part.byte_count()
+  let size = if n < 4 { 4 } else { big_at(s.part, 1, 3) + 4 }
+  if size > 131072 { fail BadServer("a message is too long") }
+  if n < size {
+    s
+  } else {
+    let rest = Session { ..s, part: s.part.copy_bytes(size, n) }
+    match s.part.byte_at(0) {
+      4 => noted(rest)?
+      24 => {
+        if size != 5 || n != 5 || s.part.byte_at(4) > 1 { fail BadServer("it changed its keys in a wrong way") }
+        let new = Session { ..rest, theirs: next_lane(s.theirs) }
+        if s.part.byte_at(4) == 0 {
+          new
+        } else {
+          written(s.socket, locked(s.ours, 22, message(24, zeros(1))).bytes)?
+          Session { ..new, ours: next_lane(s.ours) }
+        }
+      }
+      _ => fail BadServer("it sent message ${s.part.byte_at(0)} after the handshake")
+    }
+  }
+}
+
+// Says that nothing more follows. It does not close the socket.
+pub fn finish(s: Session) needs Net { Net.write(s.socket, locked(s.ours, 21, empty_bytes().push_bytes(1, 2)).bytes) catch { _ => () } }

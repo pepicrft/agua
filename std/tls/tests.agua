@@ -1,0 +1,98 @@
+use ascii
+use hash
+use x509
+
+fn unhex(s: Str) -> Bytes { for i in 0..s.size() / 2 with b = empty_bytes() { b.push_bytes(ascii.number(s.slice(2 * i, 2 * i + 2), 16).or(0), 1) } }
+
+// From the first handshake in RFC 8448, whose hashes are the same as here.
+test "keys match RFC 8448" {
+  let shared = unhex("8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d")
+  let s = handshake_secrets(shared, unhex("860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8"))
+  let whole = unhex("9608102a0f1ccc6db6250b7b7e417b1a000eaada3daae4777a7686c9ff83df13")
+  let all = [s.client, s.server, s.next, lane(s.server).start, derived(s.server, "finished", empty_bytes(), 32), derived(s.next, "c ap traffic", whole, 32)]
+  assert (for b in all with out = [] { out.push(hash.hex(b)) }) == [
+    "b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21",
+    "b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38",
+    "18df06843d13a08bf2a449844c5f8a478001bc4d4c627984d5a41da8d0402919",
+    "5d313eb2671276ee13000b30",
+    "008d3b66f816ea559f96b537e885c31fc068bf492c652f01f288a1d8cdc19fc8",
+    "9e40646ce79a7f9dc05af8889bce6552875afa0b06df0087f792ebb7c17504a5",
+  ]
+}
+
+test "records keep their order" {
+  let l = lane(hash.sha256(empty_bytes()))
+  let sent = locked(l, 23, for i in 0..20000 with b = empty_bytes() { b.push_bytes(i % 251, 1) })
+  assert sent.lane.count == 2 && sent.bytes.byte_count() == 20000 + 2 * 22
+  assert nonce(l) != nonce(sent.lane) && nonce(l) == l.start
+  assert next_lane(l).key != l.key && next_lane(l).count == 0
+}
+
+// ---- A recorded session ----
+//
+// `tests/tls/recorded.hex` is what OpenSSL answered to a client with these `random` bytes, up to the end of the connection.
+
+layer Same(n: Int) for Random {
+  fn bytes(count: Int) -> Bytes {
+    become n = n + 1
+    for _ in 0..count with b = empty_bytes() { b.push_bytes(n, 1) }
+  }
+}
+
+// In 2030.
+layer Stopped() for Clock {
+  fn now_ms() -> Int { 1893456000000 }
+}
+
+// Hands out what was recorded, a few bytes at a time.
+layer Replay(left: Bytes, step: Int, written: Int) for Net {
+  fn connect(address: Bytes, port: Int, timeout_ms: Int) -> Int fails NetError { 1 }
+  fn write(connection: Int, data: Bytes) fails NetError { become written = written + data.byte_count() }
+  fn read(connection: Int) -> Bytes fails NetError {
+    let n = if left.byte_count() < step { left.byte_count() } else { step }
+    let next = left.copy_bytes(0, n)
+    become left = left.copy_bytes(n, left.byte_count())
+    next
+  }
+  fn close(connection: Int) { }
+  fn ask(address: Bytes, port: Int, question: Bytes, timeout_ms: Int) -> Bytes fails NetError { question }
+}
+
+fn recorded() -> Bytes { unhex((embed "../../tests/tls/recorded.hex").trim()) }
+
+// Everything that arrives in a session, or what is wrong.
+fn heard_all(data: Bytes, step: Int) -> Str {
+  provide Same(0) { provide Stopped() { provide Replay(data, step, 0) {
+    let all = conversation() catch { e => "${e}" }
+    all
+  } } }
+}
+
+fn conversation() -> Str needs Clock, Net, Random fails Error {
+  let s = start(1, "localhost", ["http/1.1"], x509.from_pem(embed "../../tests/tls/root.pem"), 1000)?
+  assert s.protocol == "http/1.1"
+  until_end(send(s, empty_bytes().push_text("hello"))?, "")?
+}
+
+fn until_end(s: Session, so_far: Str) -> Str needs Clock, Net fails Error {
+  let r = receive(s, 1893456001000)?
+  if r.data.byte_count() == 0 { so_far } else { until_end(r.session, so_far ++ r.data.copy_text(0, r.data.byte_count()))? }
+}
+
+test "a recorded session opens, however it arrives" {
+  for step in [1, 7, 1000, 100000] { assert heard_all(recorded(), step) == "one two" }
+}
+
+test "a session that ends early says so" {
+  let b = recorded()
+  for cut in 1..b.byte_count() / 200 { assert heard_all(b.copy_bytes(0, cut * 200), 100000) == "CutOff" }
+  // All but the message that says that this is the end.
+  assert heard_all(b.copy_bytes(0, b.byte_count() - 24), 100000) == "CutOff"
+}
+
+test "a session with a changed byte does not open" {
+  let b = recorded()
+  let fine = parallel for i in 0..b.byte_count() / 41 { heard_all(b.set_bytes(41 * i, bit_xor(b.byte_at(41 * i), 1), 1), 100000) == "one two" }
+  // The version in front of the first record means nothing any more.
+  for i in 0..fine.len() { assert !fine[i] || i == 0 }
+}

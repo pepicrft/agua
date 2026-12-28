@@ -3,7 +3,7 @@ fn problem(e: Error) -> Str {
   match e {
     BadUrl(_) => "url"
     BadHeader(_) => "header"
-    NeedsTls(_) => "tls"
+    NotSecure(_) => "tls"
     Lookup(_) => "lookup"
     Lost(_) => "lost"
     BadReply(_) => "reply"

@@ -1,0 +1,557 @@
+// Decides whether a chain of certificates proves who a server is, after RFC 5280 and the rules that browsers have for web
+// servers. Whatever is written in an unusual way is refused, since two programs could read it differently.
+//
+// It does not know whether a certificate was revoked.
+//
+// UNAUDITED. No cryptographer has looked at this.
+
+use ascii
+use dns
+use hash
+use signature
+
+pub enum Error {
+  BadCertificate(Str),
+  NotTrusted(Str), // why the last way to a root that was tried does not hold
+  WrongHost(Str),
+}
+
+// The key of the server called `host`, which can also be an address. `chain` has its own certificate first, and then others in
+// any order. `now` is in seconds since 1970.
+pub fn server_key(chain: List<Bytes>, roots: List<Bytes>, host: Str, now: Int) -> signature.Key fails Error {
+  if chain == [] { fail BadCertificate("there is none") }
+  // Nobody needs more, and each one costs time.
+  if chain.len() > 16 { fail BadCertificate("there are too many") }
+  let own = certificate(chain[0], false)?
+  if own.is_ca { fail BadCertificate("a server has that of an authority") }
+  if !own.for_servers || !own.signs { fail BadCertificate("it is not for servers") }
+  if !is_current(own, now) { fail NotTrusted("the certificate of the server is not valid now") }
+  if !(for n in own.names with found = false { found || names_host(n, host) }) { fail WrongHost(host) }
+  let others = for i in 1..chain.len() with out = [] {
+    // One that is not needed may be of a kind that this does not know.
+    match readable(chain[i], false) {
+      Some(c) => out.push(c)
+      None => out
+    }
+  }
+  let all = Known { others, roots, now }
+  let done = search(all, [own], Search { found: false, left: 32, why: "its authority is not known" })
+  if !done.found { fail NotTrusted(done.why) }
+  own.key
+}
+
+// The certificates in a file such as `/etc/ssl/certs/ca-certificates.crt`.
+pub fn from_pem(text: Str) -> List<Bytes> {
+  let parts = text.split("-----BEGIN CERTIFICATE-----")
+  for i in 1..parts.len() with out = [] {
+    let data = from_base64(parts[i].split("-----END")[0])
+    if data.byte_count() == 0 { out } else { out.push(data) }
+  }
+}
+
+fn from_base64(s: Str) -> Bytes {
+  let start = Digits { out: empty_bytes(), some: 0, bits: 0 }
+  (for i in 0..s.size() with d = start {
+    let c = s.byte(i)
+    let v = if c >= 65 && c <= 90 { c - 65 } else if c >= 97 && c <= 122 { c - 71 } else if c >= 48 && c <= 57 { c + 4 } else if c == 43 { 62 } else if c == 47 { 63 } else { -1 }
+    if v < 0 {
+      d
+    } else {
+      let some = bit_and(d.some, 255) * 64 + v
+      if d.bits < 2 { Digits { ..d, some, bits: d.bits + 6 } } else { Digits { out: d.out.push_bytes(bit_and(shift_right(some, d.bits - 2), 255), 1), some, bits: d.bits - 2 } }
+    }
+  }).out
+}
+struct Digits { out: Bytes, some: Int, bits: Int }
+
+// ---- DER ----
+
+// One value: where it starts, where its content starts, and where it ends.
+struct Item { tag: Int, start: Int, at: Int, end: Int }
+
+fn wrong(what: Str) -> Error { BadCertificate(what) }
+
+fn item(b: Bytes, i: Int, end: Int) -> Item fails Error {
+  if i + 2 > end { fail wrong("it ends too soon") }
+  let tag = b.byte_at(i)
+  let first = b.byte_at(i + 1)
+  if bit_and(tag, 31) == 31 { fail wrong("it has an unknown tag") }
+  let count = if first < 128 { 0 } else { first - 128 }
+  if first == 128 || count > 3 || i + 2 + count > end { fail wrong("it has a wrong length") }
+  let size = if count == 0 { first } else { for k in 0..count with n = 0 { n * 256 + b.byte_at(i + 2 + k) } }
+  if count > 0 && (size < 128 || b.byte_at(i + 2) == 0) { fail wrong("it has a length that is longer than needed") }
+  let at = i + 2 + count
+  if at + size > end { fail wrong("it ends too soon") }
+  Item { tag, start: i, at, end: at + size }
+}
+
+fn items(b: Bytes, i: Int, end: Int, out: List<Item>) -> List<Item> fails Error {
+  if i == end {
+    out
+  } else {
+    let next = item(b, i, end)?
+    items(b, next.end, end, out.push(next))?
+  }
+}
+
+// The values inside one with this tag.
+fn inside(b: Bytes, i: Item, tag: Int) -> List<Item> fails Error {
+  if i.tag != tag { fail wrong("it has something in the wrong place") }
+  items(b, i.at, i.end, [])?
+}
+
+fn content(b: Bytes, i: Item) -> Bytes { b.copy_bytes(i.at, i.end) }
+fn whole(b: Bytes, i: Item) -> Bytes { b.copy_bytes(i.start, i.end) }
+
+fn is_true(b: Bytes, i: Item) -> Bool fails Error {
+  // False is the default, which DER leaves out.
+  if i.tag != 1 || i.end != i.at + 1 || b.byte_at(i.at) != 255 { fail wrong("it has a wrong truth value") }
+  true
+}
+
+// A number that is not below zero, without the zero that keeps its first bit clear.
+fn positive(b: Bytes, i: Item) -> Bytes fails Error {
+  let size = i.end - i.at
+  if i.tag != 2 || size == 0 || b.byte_at(i.at) > 127 || size > 1 && b.byte_at(i.at) == 0 && b.byte_at(i.at + 1) < 128 { fail wrong("it has a wrong number") }
+  b.copy_bytes(if size > 1 && b.byte_at(i.at) == 0 { i.at + 1 } else { i.at }, i.end)
+}
+
+// The bytes of a list of bits that fills them.
+fn bits_of(b: Bytes, i: Item) -> Bytes fails Error {
+  if i.tag != 3 || i.end < i.at + 2 || b.byte_at(i.at) != 0 { fail wrong("it has wrong bits") }
+  b.copy_bytes(i.at + 1, i.end)
+}
+
+// The name of a kind of thing, in hexadecimal.
+fn kind(b: Bytes, i: Item) -> Str fails Error {
+  if i.tag != 6 || i.end == i.at || b.byte_at(i.end - 1) > 127 { fail wrong("it has a wrong identifier") }
+  hash.hex(content(b, i))
+}
+
+// ---- One certificate ----
+
+struct Name { tag: Int, data: Bytes }
+struct Limits { allowed: List<Name>, refused: List<Name> }
+
+struct Certificate {
+  body: Bytes, method: Option<signature.Method>, signed: Bytes, issuer: Bytes, subject: Bytes, start: Int, end: Int,
+  key: signature.Key, is_ca: Bool, below: Option<Int>, signs: Bool, certifies: Bool, for_servers: Bool, names: List<Name>, limits: Option<Limits>,
+}
+
+fn readable(b: Bytes, is_root: Bool) -> Option<Certificate> {
+  let c = maybe(b, is_root) catch { _ => None }
+  c
+}
+fn maybe(b: Bytes, is_root: Bool) -> Option<Certificate> fails Error { Some(certificate(b, is_root)?) }
+
+// Roots are trusted because they are in the list, so some of their old habits are fine.
+fn certificate(b: Bytes, is_root: Bool) -> Certificate fails Error {
+  let top = items(b, 0, b.byte_count(), [])?
+  if top.len() != 1 { fail wrong("something follows it") }
+  let three = inside(b, top[0], 48)?
+  if three.len() != 3 { fail wrong("it does not have three parts") }
+  let body = inside(b, three[0], 48)?
+  // The first part says that this is version 3, the only one with extensions.
+  if body.len() != 8 || hash.hex(whole(b, body[0])) != "a003020102" { fail wrong("it is not of version 3") }
+  if !is_root {
+    let serial = positive(b, body[1])?
+    if body[1].end - body[1].at > 20 || hash.hex(serial) == "00" { fail wrong("it has a wrong serial number") }
+  }
+  if whole(b, body[2]) != whole(b, three[1]) { fail wrong("it names two ways of signing") }
+  let times = inside(b, body[4], 48)?
+  if times.len() != 2 { fail wrong("it has no time span") }
+  let wrapped = inside(b, body[7], 163)?
+  if wrapped.len() != 1 { fail wrong("it has wrong extensions") }
+  let list = inside(b, wrapped[0], 48)?
+  if list == [] || body[3].end == body[3].at { fail wrong("it has no issuer or no extensions") }
+  let plain = Certificate {
+    body: whole(b, three[0]), method: method_of(b, three[1])?, signed: bits_of(b, three[2])?, issuer: name_of(b, body[3])?,
+    subject: name_of(b, body[5])?, start: time(b, times[0], is_root)?, end: time(b, times[1], is_root)?, key: key_of(b, body[6])?,
+    is_ca: false, below: None, signs: true, certifies: true, for_servers: true, names: [], limits: None,
+  }
+  let done = for e in list with s = (Extended { c: plain, seen: [], critical_names: false, has_key_id: false, has_authority: false }) {
+    with_extension(b, e, is_root, s)?
+  }
+  let c = done.c
+  if !is_root {
+    let nameless = body[5].end == body[5].at
+    if nameless && (c.is_ca || !done.critical_names) { fail wrong("it does not say whose it is") }
+    if !nameless && done.critical_names { fail wrong("its names are critical, although it has a subject") }
+    if c.below != None && !(c.is_ca && c.certifies) { fail wrong("it limits certificates below it, but may sign none") }
+    if c.limits != None && !c.is_ca { fail wrong("it limits names below it, but may sign none") }
+    if !done.has_authority { fail wrong("it does not say which key signed it") }
+    if c.is_ca && !done.has_key_id { fail wrong("it does not say which key it has") }
+  }
+  c
+}
+
+// A name is a list of sets of pairs. It is compared as it is written, but it has to be written well.
+fn name_of(b: Bytes, i: Item) -> Bytes fails Error {
+  for set in inside(b, i, 48)? {
+    let pairs = inside(b, set, 49)?
+    if pairs == [] { fail wrong("it has an empty name") }
+    for p in pairs { if inside(b, p, 48)?.len() != 2 { fail wrong("it has a wrong name") } }
+  }
+  whole(b, i)
+}
+
+struct Extended { c: Certificate, seen: List<Str>, critical_names: Bool, has_key_id: Bool, has_authority: Bool }
+
+fn with_extension(b: Bytes, e: Item, is_root: Bool, s: Extended) -> Extended fails Error {
+  let parts = inside(b, e, 48)?
+  if parts.len() < 2 || parts.len() > 3 { fail wrong("it has a wrong extension") }
+  let id = kind(b, parts[0])?
+  let critical = parts.len() == 3 && is_true(b, parts[1])?
+  let value = parts[parts.len() - 1]
+  if value.tag != 4 { fail wrong("it has a wrong extension") }
+  if s.seen.contains(id) { fail wrong("it has an extension twice") }
+  let s = Extended { ..s, seen: s.seen.push(id) }
+  let c = s.c
+  match id {
+    // Whether it belongs to an authority.
+    "551d13" => {
+      let fields = inside(b, only(b, value)?, 48)?
+      let is_ca = fields != [] && fields[0].tag == 1 && is_true(b, fields[0])?
+      if fields.len() > (if is_ca { 2 } else { 0 }) { fail wrong("it has wrong basic constraints") }
+      if is_ca && !critical && !is_root { fail wrong("its basic constraints are not critical") }
+      let below = if fields.len() == 2 { Some(small(positive(b, fields[1])?)) } else { None }
+      Extended { ..s, c: Certificate { ..c, is_ca, below } }
+    }
+    // What its key may do.
+    "551d0f" => {
+      let bits = only(b, value)?
+      if bits.tag != 3 || bits.end < bits.at + 2 || bits.end > bits.at + 3 { fail wrong("it has a wrong key usage") }
+      let unused = b.byte_at(bits.at)
+      let last = b.byte_at(bits.end - 1)
+      if unused > 7 || bit_and(last, shift_left(1, unused + 1) - 1) != shift_left(1, unused) { fail wrong("it has a wrong key usage") }
+      let first = b.byte_at(bits.at + 1)
+      Extended { ..s, c: Certificate { ..c, signs: bit_and(first, 128) != 0, certifies: bit_and(first, 4) != 0 } }
+    }
+    // What it is for. The number that stands for everything does not count, as in browsers.
+    "551d25" => {
+      let uses = inside(b, only(b, value)?, 48)?
+      if uses == [] { fail wrong("it is for nothing") }
+      let found = for u in uses with found = false {
+        let k = kind(b, u)?
+        found || k == "2b06010505070301" || is_root && k == "551d2500"
+      }
+      Extended { ..s, c: Certificate { ..c, for_servers: found } }
+    }
+    "551d11" => {
+      let names = names_in(b, inside(b, only(b, value)?, 48)?)
+      if names == [] { fail wrong("it has an empty list of names") }
+      for n in names { check_name(n)? }
+      Extended { ..s, c: Certificate { ..c, names }, critical_names: critical }
+    }
+    "551d1e" => {
+      if !critical && !is_root { fail wrong("its limits for names are not critical") }
+      Extended { ..s, c: Certificate { ..c, limits: Some(limits_in(b, only(b, value)?)?) } }
+    }
+    "551d0e" => {
+      if critical || only(b, value)?.tag != 4 { fail wrong("it has a wrong key identifier") }
+      Extended { ..s, has_key_id: true }
+    }
+    "551d23" => {
+      let fields = inside(b, only(b, value)?, 48)?
+      if critical || !is_root && (fields == [] || fields[0].tag != 128) { fail wrong("it has a wrong authority key identifier") }
+      Extended { ..s, has_authority: true }
+    }
+    _ => {
+      if critical { fail wrong("it has a critical extension that is not known: ${id}") }
+      s
+    }
+  }
+}
+
+// The one value inside an extension.
+fn only(b: Bytes, i: Item) -> Item fails Error {
+  let all = items(b, i.at, i.end, [])?
+  if all.len() != 1 { fail wrong("it has a wrong extension") }
+  all[0]
+}
+
+// Larger numbers are all the same here: no chain gets that long.
+fn small(b: Bytes) -> Int { if b.byte_count() == 1 { b.byte_at(0) } else { 255 } }
+
+fn names_in(b: Bytes, all: List<Item>) -> List<Name> { for i in all with out = [] { out.push(Name { tag: i.tag, data: content(b, i) }) } }
+
+fn text_of(b: Bytes) -> Str {
+  for i in 0..b.byte_count() with s = "" { if b.byte_at(i) < 33 || b.byte_at(i) > 126 { s ++ "?" } else { s ++ b.copy_text(i, i + 1) } }
+}
+
+// Labels with dots between them. No program should have to guess what `a..b` or `-a` means.
+fn is_dns(s: Str) -> Bool {
+  for label in s.split(".") with fine = s.size() < 254 {
+    let n = label.size()
+    let known = for i in 0..n with k = n > 0 && n < 64 { k && (ascii.is_letter(label.byte(i)) || ascii.is_digit(label.byte(i)) || label.byte(i) == 45 || label.byte(i) == 95) }
+    fine && known && label.byte(0) != 45 && label.byte(n - 1) != 45
+  }
+}
+
+fn check_name(n: Name) fails Error {
+  match n.tag {
+    130 => {
+      let s = text_of(n.data)
+      if !is_dns(if s.starts_with("*.") { s.slice(2, s.size()) } else { s }) { fail wrong("it has a wrong name: ${s}") }
+    }
+    135 => { if n.data.byte_count() != 4 && n.data.byte_count() != 16 { fail wrong("it has a wrong address") } }
+    _ => { if n.data.byte_count() == 0 || n.tag < 128 { fail wrong("it has a wrong name") } }
+  }
+}
+
+fn limits_in(b: Bytes, i: Item) -> Limits fails Error {
+  let lists = inside(b, i, 48)?
+  if lists == [] { fail wrong("it limits names to nothing") }
+  for l in lists with limits = (Limits { allowed: [], refused: [] }) {
+    let names = for t in inside(b, l, if l.tag == 161 { 161 } else { 160 })? with out = [] {
+      let base = inside(b, t, 48)?
+      if base.len() != 1 { fail wrong("it has wrong limits for names") }
+      let n = Name { tag: base[0].tag, data: content(b, base[0]) }
+      check_limit(n)?
+      out.push(n)
+    }
+    if names == [] { fail wrong("it limits names to nothing") }
+    if l.tag == 161 { Limits { ..limits, refused: limits.refused ++ names } } else { Limits { ..limits, allowed: limits.allowed ++ names } }
+  }
+}
+
+fn check_limit(n: Name) fails Error {
+  if n.tag == 130 && n.data.byte_count() > 0 && !is_dns(text_of(n.data)) { fail wrong("it limits names in a wrong way") }
+  if n.tag == 135 {
+    let size = n.data.byte_count()
+    if size != 8 && size != 32 { fail wrong("it limits addresses in a wrong way") }
+    // The mask has to be ones and then zeros.
+    let last = for i in size / 2..size with last = 255 {
+      let m = n.data.byte_at(i)
+      if last != 255 && m != 0 || ![0, 128, 192, 224, 240, 248, 252, 254, 255].contains(m) { fail wrong("it limits addresses in a wrong way") }
+      m
+    }
+  }
+}
+
+// ---- Keys and signatures ----
+
+fn method_of(b: Bytes, i: Item) -> Option<signature.Method> fails Error {
+  let parts = inside(b, i, 48)?
+  if parts == [] || parts.len() > 2 { fail wrong("it has a wrong algorithm") }
+  let empty = parts.len() == 1
+  let null = empty || hash.hex(whole(b, parts[1])) == "0500"
+  match kind(b, parts[0])? {
+    "2a864886f70d01010b" => if null { Some(signature.Pkcs1(signature.Sha256)) } else { None }
+    "2a864886f70d01010c" => if null { Some(signature.Pkcs1(signature.Sha384)) } else { None }
+    "2a864886f70d01010d" => if null { Some(signature.Pkcs1(signature.Sha512)) } else { None }
+    "2a8648ce3d040302" => if empty { Some(signature.Ecdsa(signature.Sha256)) } else { None }
+    "2a8648ce3d040303" => if empty { Some(signature.Ecdsa(signature.Sha384)) } else { None }
+    "2a8648ce3d040304" => if empty { Some(signature.Ecdsa(signature.Sha512)) } else { None }
+    "2a864886f70d01010a" => if empty { None } else { pss_of(hash.hex(whole(b, parts[1]))) }
+    _ => None
+  }
+}
+
+// These parameters name a hash twice and the size of the salt. Only the usual three are known, each in its one form.
+fn pss_of(given: Str) -> Option<signature.Method> {
+  for k in [1, 2, 3] with found = None {
+    let h = "300d060960864801650304020${k}0500"
+    let salt = ["20", "30", "40"][k - 1]
+    let form = "3034a00f${h}a11c301a06092a864886f70d010108${h}a2030201${salt}"
+    if given == form { Some(signature.Pss([signature.Sha256, signature.Sha384, signature.Sha512][k - 1])) } else { found }
+  }
+}
+
+fn key_of(b: Bytes, i: Item) -> signature.Key fails Error {
+  let parts = inside(b, i, 48)?
+  if parts.len() != 2 { fail wrong("it has no key") }
+  let way = inside(b, parts[0], 48)?
+  if way.len() != 2 { fail wrong("it has a key of a kind that is not known") }
+  let bits = bits_of(b, parts[1])?
+  match kind(b, way[0])? ++ " " ++ hash.hex(whole(b, way[1])) {
+    "2a864886f70d010101 0500" => {
+      let top = items(bits, 0, bits.byte_count(), [])?
+      if top.len() != 1 { fail wrong("it has a wrong key") }
+      let two = inside(bits, top[0], 48)?
+      if two.len() != 2 { fail wrong("it has a wrong key") }
+      signature.Rsa(positive(bits, two[0])?, positive(bits, two[1])?)
+    }
+    "2a8648ce3d0201 06082a8648ce3d030107" => signature.Point(signature.P256, bits)
+    "2a8648ce3d0201 06052b81040022" => signature.Point(signature.P384, bits)
+    _ => fail wrong("it has a key of a kind that is not known")
+  }
+}
+
+// ---- Time ----
+
+// Seconds since 1970. Years until 2049 have two digits.
+fn time(b: Bytes, i: Item, is_root: Bool) -> Int fails Error {
+  let s = text_of(content(b, i))
+  let long = i.tag == 24
+  if i.tag != 23 && !long || s.size() != (if long { 15 } else { 13 }) || !s.ends_with("Z") { fail wrong("it has a wrong time") }
+  let at = if long { 4 } else { 2 }
+  let given = ascii.number(s.slice(0, at), 10).or(-1)
+  let year = if long { given } else if given < 50 { 2000 + given } else { 1900 + given }
+  let rest = for k in 0..5 with out = [] { out.push(ascii.number(s.slice(at + 2 * k, at + 2 * k + 2), 10).or(99)) }
+  let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+  if given < 0 || rest[0] < 1 || rest[0] > 12 || rest[2] > 23 || rest[3] > 59 || rest[4] > 59 { fail wrong("it has a wrong time") }
+  let days = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+  if rest[1] < 1 || rest[1] > days[rest[0] - 1] { fail wrong("it has a wrong time") }
+  if long && year < 2050 && !is_root { fail wrong("it has a time in the wrong form") }
+  let before = for m in 0..rest[0] - 1 with n = rest[1] - 1 { n + days[m] }
+  let y = year - 1
+  (365 * y + y / 4 - y / 100 + y / 400 - 719162 + before) * 86400 + rest[2] * 3600 + rest[3] * 60 + rest[4]
+}
+
+fn is_current(c: Certificate, now: Int) -> Bool { c.start <= now && now <= c.end }
+
+// ---- Names ----
+
+fn names_host(n: Name, host: Str) -> Bool {
+  match dns.address(host) {
+    Some(address) => n.tag == 135 && n.data == address
+    None => {
+      let name = ascii.lowercase(text_of(n.data))
+      let wanted = ascii.lowercase(host)
+      if n.tag != 130 {
+        false
+      } else if name.starts_with("*.") {
+        // It stands for one label, and never for a whole top-level domain.
+        let dot = wanted.find_text(".", 0).or(0)
+        dot > 0 && wanted.slice(dot, wanted.size()) == name.slice(1, name.size()) && name.split(".").len() > 2
+      } else {
+        name == wanted
+      }
+    }
+  }
+}
+
+fn is_under(name: Str, base: Str) -> Bool { base == "" || name == base || name.ends_with(".${base}") }
+
+// Whether a name is in the part of all names that a limit covers. For `*.a`, all names that it stands for have to be.
+fn covers(limit: Name, n: Name) -> Bool {
+  match n.tag {
+    130 => {
+      let name = ascii.lowercase(text_of(n.data))
+      is_under(if name.starts_with("*.") { name.slice(2, name.size()) } else { name }, ascii.lowercase(text_of(limit.data)))
+    }
+    135 => {
+      let size = n.data.byte_count()
+      limit.data.byte_count() == 2 * size && for i in 0..size with same = true {
+        same && bit_and(bit_xor(n.data.byte_at(i), limit.data.byte_at(i)), limit.data.byte_at(size + i)) == 0
+      }
+    }
+    // The names of people and companies are lists, of which the limit is the start.
+    164 => {
+      let base = inner(limit.data)
+      let own = inner(n.data)
+      base.byte_count() <= own.byte_count() && own.copy_bytes(0, base.byte_count()) == base
+    }
+    _ => false
+  }
+}
+
+// What is inside of the list, which was read before.
+fn inner(b: Bytes) -> Bytes {
+  let i = item(b, 0, b.byte_count()) catch { _ => Item { tag: 0, start: 0, at: 0, end: 0 } }
+  content(b, i)
+}
+
+fn is_refused(limit: Name, n: Name) -> Bool {
+  let base = ascii.lowercase(text_of(limit.data))
+  let name = ascii.lowercase(text_of(n.data))
+  // `*.a` also stands for `b.a`, so refusing that refuses it too. Kinds of names that are not known are always refused.
+  covers(limit, n) || n.tag == 130 && name.starts_with("*.") && base.ends_with(name.slice(1, name.size())) || ![130, 135, 164].contains(n.tag)
+}
+
+// More comparisons than any honest certificate needs count as a no, or a stranger could make this take seconds.
+fn is_within(limits: Limits, c: Certificate) -> Bool {
+  let all = if inner(c.subject).byte_count() == 0 { c.names } else { c.names.push(Name { tag: 164, data: c.subject }) }
+  let few = all.len() * (limits.allowed.len() + limits.refused.len()) <= 10000
+  for n in if few { all } else { [] } with fine = few {
+    let refused = for l in limits.refused with r = false { r || l.tag == n.tag && is_refused(l, n) }
+    let same = for l in limits.allowed with same = [] { if l.tag == n.tag { same.push(l) } else { same } }
+    let allowed = for l in same with a = same == [] { a || covers(l, n) }
+    fine && !refused && allowed
+  }
+}
+
+// ---- The way to a root ----
+
+struct Known { others: List<Certificate>, roots: List<Bytes>, now: Int }
+
+// `left` is how many signatures may still be checked, so that nobody can make this slow with a maze of certificates.
+struct Search { found: Bool, left: Int, why: Str }
+
+// Tries everyone who may have signed the last of `path`, which starts with the certificate of the server.
+fn search(k: Known, path: List<Certificate>, so_far: Search) -> Search {
+  let last = path[path.len() - 1]
+  let trusted = for r in k.roots with s = so_far {
+    // Most roots have another name, which is quick to see.
+    if s.found || !has_subject(r, last.issuer) {
+      s
+    } else {
+      match readable(r, true) {
+        Some(c) => step(k, path, c, true, s)
+        None => Search { ..s, why: "its root is of a kind that is not known" }
+      }
+    }
+  }
+  if path.len() > 8 {
+    trusted
+  } else {
+    for c in k.others with s = trusted { if s.found || c.subject != last.issuer || path.contains(c) { s } else { step(k, path, c, false, s) } }
+  }
+}
+
+fn step(k: Known, path: List<Certificate>, c: Certificate, is_root: Bool, s: Search) -> Search {
+  let last = path[path.len() - 1]
+  // Those that an authority made for itself do not count.
+  let between = for i in 1..path.len() with n = 0 { if path[i].subject == path[i].issuer { n } else { n + 1 } }
+  let named = match c.limits {
+    Some(limits) => for i in 0..path.len() with fine = true { fine && (i > 0 && path[i].subject == path[i].issuer || is_within(limits, path[i])) }
+    None => true
+  }
+  let why = if !c.is_ca || !c.certifies {
+    "it was signed by someone who is no authority"
+  } else if !c.for_servers {
+    "its authority is not for servers"
+  } else if !is_current(c, k.now) {
+    "its authority is not valid now"
+  } else if between > c.below.or(255) {
+    "there are more authorities than allowed"
+  } else if !named {
+    "its authority may not sign for this name"
+  } else if s.left == 0 {
+    "there are too many ways to check"
+  } else {
+    ""
+  }
+  if why != "" {
+    Search { ..s, why }
+  } else {
+    let good = match last.method {
+      Some(m) => signature.is_usable(last.key) && signature.is_valid(c.key, m, last.body, last.signed)
+      None => false
+    }
+    let next = Search { ..s, left: s.left - 1 }
+    if !good {
+      Search { ..next, why: "a signature is wrong or of a kind that is not known" }
+    } else if is_root {
+      Search { ..next, found: true }
+    } else {
+      search(k, path.push(c), next)
+    }
+  }
+}
+
+fn has_subject(b: Bytes, name: Bytes) -> Bool {
+  let same = subject_of(b) catch { _ => empty_bytes() }
+  same == name
+}
+
+fn subject_of(b: Bytes) -> Bytes fails Error {
+  let top = item(b, 0, b.byte_count())?
+  let body = item(b, top.at, top.end)?
+  let last = for i in 0..6 with last = item(b, body.at, body.end)? {
+    // Version 1 leaves the first part out.
+    if i == 0 && last.tag != 160 { item(b, body.at, body.end)? } else if i == 5 { last } else { item(b, last.end, body.end)? }
+  }
+  whole(b, last)
+}
