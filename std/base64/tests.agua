@@ -1,0 +1,21 @@
+fn data(s: Str) -> Bytes { empty_bytes().push_text(s) }
+
+test "the examples of RFC 4648" {
+  let words = ["", "f", "fo", "foo", "foob", "fooba", "foobar"]
+  let codes = ["", "Zg==", "Zm8=", "Zm9v", "Zm9vYg==", "Zm9vYmE=", "Zm9vYmFy"]
+  for i in 0..words.len() {
+    assert encode(data(words[i])) == codes[i] && decode(codes[i]) == Some(data(words[i]))
+    assert decode(codes[i].split("=")[0]) == Some(data(words[i]))
+  }
+}
+
+test "every byte comes back" {
+  let all = for i in 0..256 with b = empty_bytes() { b.push_bytes(255 - i, 1) }
+  assert decode(encode(all)) == Some(all)
+}
+
+test "both alphabets, line breaks, and nothing else" {
+  let b = empty_bytes().push_bytes(251, 1).push_bytes(255, 1).push_bytes(254, 1)
+  assert encode(b) == "+//+" && decode("+//+") == Some(b) && decode("-__-") == Some(b) && decode("+/\r\n/+\n") == Some(b)
+  for wrong in ["Z", "Zg==Zg==", "Z g=", "Zm9v!", "Zh==", "Zm9"] { assert decode(wrong) == None }
+}

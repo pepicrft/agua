@@ -1,0 +1,274 @@
+// Says who this machine is to a server. It knows no service: `AGUA_REMOTE_AUTH` picks a way that many have, the same as in
+// Struo (https://struo.run/docs/guide/infrastructure/reapi#authentication). `tuist` adds the way that only Tuist has.
+//
+// With `oidc`, the machine asks the place it runs in, such as GitHub Actions, for a token that names it. That token either is
+// the way in, or an authorization server trades it for one, after RFC 7523 or 8693.
+//
+// Whoever wants to sign in but cannot is never let through without a name: the cache is not used then, and remote work fails.
+
+use ascii
+use base64
+use hash
+use http
+use json
+
+// What goes into the header `Authorization`, or nothing. `until` is when to get another, in the time of `Clock`, or 0 if there is
+// no other. `from` is for messages.
+struct Pass { value: Str, until: Int, from: Str }
+
+// Where a pass comes from: a variable, the identity of this job for an audience, or an account of Tuist.
+enum SignIn { Variables, Job(Str), Tuist(Project) }
+
+fn pass_from(s: SignIn) -> Pass needs Clock, Files, Net, Process, Random fails Trouble {
+  match s {
+    Variables => variable_pass(auth_kind()?)?
+    Job(audience) => job_pass(audience)?
+    Tuist(project) => tuist_pass(project)?
+  }
+}
+
+// `bearer`, `basic`, `oidc`, or nothing.
+fn auth_kind() -> Str needs Process fails Trouble {
+  let kind = setting("AGUA_REMOTE_AUTH")
+  if !["", "bearer", "basic", "oidc"].contains(kind) { fail Barred("AGUA_REMOTE_AUTH has to be bearer, basic or oidc") }
+  if kind == "" && Process.variable("AGUA_REMOTE_CACHE_TOKEN") != None { "bearer" } else { kind }
+}
+
+fn variable_pass(kind: Str) -> Pass needs Process fails Trouble {
+  match kind {
+    "bearer" => fixed_pass("AGUA_REMOTE_CACHE_TOKEN", "Bearer ${needed("AGUA_REMOTE_CACHE_TOKEN")?}")?
+    "basic" => {
+      let user = needed("AGUA_REMOTE_USER")?
+      if user.find_text(":", 0) != None { fail Barred("AGUA_REMOTE_USER cannot contain `:`") }
+      let both = empty_bytes().push_text("${user}:${needed("AGUA_REMOTE_PASSWORD")?}")
+      fixed_pass("AGUA_REMOTE_USER", "Basic ${base64.encode(both)}")?
+    }
+    _ => Pass { value: "", until: 0, from: "a request without a token" }
+  }
+}
+
+// An empty variable is what CI makes of a secret that a job may not see.
+fn needed(name: Str) -> Str needs Process fails Trouble {
+  match Process.variable(name) {
+    None => fail Down("${name} is not set")
+    Some("") => fail Down("${name} is empty")
+    Some(value) => value
+  }
+}
+
+fn fixed_pass(from: Str, value: Str) -> Pass fails Trouble {
+  if !http.is_safe(http.Header { name: "Authorization", value }) { fail Barred("${from} has a character that cannot be sent") }
+  Pass { value, until: 0, from }
+}
+
+// A token that lasts for some seconds. It is replaced a minute before that, or halfway if it is that short.
+fn short_pass(from: Str, token: Str, seconds: Option<Int>) -> Pass needs Clock fails Trouble {
+  if !is_plain(token) { fail Down("${from} is not a token") }
+  let left = seconds.or(300)
+  Pass { value: "Bearer ${token}", until: Clock.now_ms() + (if left > 120 { left - 60 } else { left / 2 }) * 1000, from }
+}
+
+// Visible ASCII, without what would end a text in JSON.
+fn is_plain(s: Str) -> Bool { for i in 0..s.size() with fine = s != "" { fine && s.byte(i) > 32 && s.byte(i) < 127 && s.byte(i) != 34 && s.byte(i) != 92 } }
+
+// ---- The identity of a job ----
+
+fn job_audience(url: http.Url) -> Str needs Process {
+  let named = setting("AGUA_OIDC_AUDIENCE")
+  let server = setting("AGUA_OIDC_SERVER")
+  if named != "" { named } else if server != "" { server } else { "${if url.secure { "https" } else { "http" }}://${http.host_header(url)}" }
+}
+
+fn job_pass(audience: Str) -> Pass needs Clock, Files, Net, Process, Random fails Trouble {
+  let server = setting("AGUA_OIDC_SERVER")
+  if server == "" {
+    for name in ["AGUA_OIDC_GRANT", "AGUA_OIDC_RESOURCE", "AGUA_OIDC_SCOPE"] { if setting(name) != "" { fail Barred("${name} needs AGUA_OIDC_SERVER") } }
+    let token = job_identity(audience)?
+    short_pass("the identity of this job", token, seconds_left(token))?
+  } else {
+    let grant = match setting("AGUA_OIDC_GRANT") {
+      "" => "jwt-bearer"
+      "jwt-bearer" => "jwt-bearer"
+      "token-exchange" => "token-exchange"
+      _ => fail Barred("AGUA_OIDC_GRANT has to be jwt-bearer or token-exchange")
+    }
+    // A server that is set up wrong is found out before it gets a token.
+    let place = token_endpoint(server, "urn:ietf:params:oauth:grant-type:${grant}")?
+    let token = job_identity(audience)?
+    let own = if grant == "jwt-bearer" { [pair("assertion", token)] } else {
+      [pair("subject_token", token), pair("subject_token_type", "urn:ietf:params:oauth:token-type:jwt"), pair("requested_token_type", "urn:ietf:params:oauth:token-type:access_token")]
+    }
+    let more = for p in [pair("resource", setting("AGUA_OIDC_RESOURCE")), pair("scope", setting("AGUA_OIDC_SCOPE"))] with out = [] { if p.value == "" { out } else { out.push(p) } }
+    let body = form([pair("grant_type", "urn:ietf:params:oauth:grant-type:${grant}")] ++ own ++ more)
+    let said = answered(posted(place, "application/x-www-form-urlencoded", body, 3)?, "the authorization server")?
+    if ascii.lowercase(json.text(said, "token_type").or("bearer")) != "bearer" { fail Down("the authorization server gave a token of another kind than bearer") }
+    short_pass("the token of the authorization server", json.text(said, "access_token").or(""), seconds_in(said, "expires_in"))?
+  }
+}
+
+// A token from the place where this runs, which says who it is to `audience`.
+fn job_identity(audience: Str) -> Str needs Clock, Files, Net, Process, Random fails Trouble {
+  let given = setting("AGUA_OIDC_TOKEN").trim()
+  if given != "" {
+    let fits = match json.field(token_claims(given), "aud") {
+      Some(json.Text(one)) => one == audience
+      Some(json.Array(all)) => all.contains(json.Text(audience))
+      _ => false
+    }
+    if !fits { fail Barred("AGUA_OIDC_TOKEN is not for ${audience}, which its `aud` has to name") }
+    given
+  } else if is_on_github() {
+    github_identity(audience)?
+  } else if is_in_orb() {
+    orb_identity(audience)?
+  } else {
+    fail Down("nothing here says who this job is; run it in GitHub Actions with `id-token: write` or in an Amp orb, or set AGUA_OIDC_TOKEN")
+  }
+}
+
+fn is_on_github() -> Bool needs Process { setting("ACTIONS_ID_TOKEN_REQUEST_URL") != "" && setting("ACTIONS_ID_TOKEN_REQUEST_TOKEN") != "" }
+
+fn github_identity(audience: Str) -> Str needs Clock, Files, Net, Process, Random fails Trouble {
+  // The address already has a query.
+  let url = secret_url("ACTIONS_ID_TOKEN_REQUEST_URL", "${setting("ACTIONS_ID_TOKEN_REQUEST_URL")}&audience=${escaped(audience)}")?
+  let pass = fixed_pass("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "Bearer ${setting("ACTIONS_ID_TOKEN_REQUEST_TOKEN")}")?
+  let said = answered(fetched("GET", url, [pair("Authorization", pass.value)], empty_bytes())?, "GitHub Actions")?
+  let token = json.text(said, "value").or("")
+  if !is_plain(token) { fail Down("GitHub Actions gave no token") }
+  token
+}
+
+fn is_in_orb() -> Bool needs Process { ["1", "true"].contains(setting("AMP_ORB")) }
+
+fn orb_identity(audience: Str) -> Str needs Files, Process fails Trouble {
+  let token = said("amp orb id-token --audience \"\$1\"", [audience]).trim()
+  if !is_plain(token) { fail Down("`amp orb id-token` gave no token") }
+  token
+}
+
+// ---- Authorization servers ----
+
+// Where a server trades tokens, after RFC 8414, or after OpenID Connect Discovery if it does not know that.
+fn token_endpoint(server: Str, grant: Str) -> http.Url needs Clock, Files, Net, Process, Random fails Trouble {
+  let url = remote_url("AGUA_OIDC_SERVER", server, true)?
+  let path = url.path.slice(0, url.path.size() - 1)
+  let first = fetched("GET", http.Url { ..url, path: "/.well-known/oauth-authorization-server${path}" }, [], empty_bytes())?
+  let reply = if first.status == 404 { fetched("GET", http.Url { ..url, path: "${path}/.well-known/openid-configuration" }, [], empty_bytes())? } else { first }
+  let known = answered(reply, "the authorization server")?
+  if json.text(known, "issuer") != Some(server) { fail Barred("the server at AGUA_OIDC_SERVER calls itself by another name") }
+  match json.field(known, "grant_types_supported") {
+    Some(json.Array(all)) => if !all.contains(json.Text(grant)) { fail Barred("the authorization server does not support ${grant}; AGUA_OIDC_GRANT names another way") }
+    _ => ()
+  }
+  let place = secret_url("the address for tokens", json.text(known, "token_endpoint").or(""))?
+  if url.secure && !place.secure { fail Barred("the address for tokens has no TLS") }
+  place
+}
+
+// An address that gets a secret. Without TLS, that is only this machine.
+fn secret_url(name: Str, address: Str) -> http.Url fails Trouble {
+  let url = http.parse_url(address) catch { _ => fail Barred("${name} is not an address") }
+  if !url.secure && !is_this_machine(url.host) { fail Barred("${name} has no TLS") }
+  url
+}
+
+fn form(all: List<http.Header>) -> Bytes { empty_bytes().push_text((for p in all with out = [] { out.push("${p.name}=${escaped(p.value)}") }).join("&")) }
+
+fn escaped(s: Str) -> Str {
+  let out = for i in 0..s.size() with out = empty_bytes() {
+    let c = s.byte(i)
+    let is_same = ascii.is_letter(c) || ascii.is_digit(c) || [45, 46, 95, 126].contains(c)
+    if is_same { out.push_bytes(c, 1) } else { out.push_text("%${hash.hex(empty_bytes().push_bytes(c, 1))}") }
+  }
+  out.copy_text(0, out.byte_count())
+}
+
+// ---- Tokens ----
+
+// What a JSON Web Token says. Nobody checks its signature here: the server does, and this only decides when to get another.
+fn token_claims(token: Str) -> json.Value {
+  let data = base64.decode(token.split(".").get(1).or("")).or(empty_bytes())
+  let all = json.parse(data.copy_text(0, data.byte_count())) catch { _ => json.Null }
+  all
+}
+
+fn seconds_left(token: Str) -> Option<Int> needs Clock {
+  match seconds_in(token_claims(token), "exp") {
+    Some(end) => {
+      let left = end - Clock.now_ms() / 1000
+      Some(if left < 0 { 0 } else { left })
+    }
+    None => None
+  }
+}
+
+fn seconds_in(v: json.Value, name: Str) -> Option<Int> {
+  match json.field(v, name) {
+    Some(json.Number(n)) => ascii.number(n.split(".")[0], 10)
+    _ => None
+  }
+}
+
+// ---- Asking ----
+
+// One request, for what is small and needs no connection for later. It follows no redirect, which could lead a secret away.
+fn fetched(method: Str, url: http.Url, headers: List<http.Header>, body: Bytes) -> http.Reply needs Clock, Files, Net, Process, Random fails Trouble {
+  let roots = if url.secure { trusted_roots()? } else { [] }
+  let c = http.connect(url, roots, remote_timeout()) catch { e => fail Down("${url.host} cannot be reached: ${e}") }
+  let request = http.Request { method, url, headers: headers.push(pair("Accept", "application/json")), body }
+  let got = http.exchange(c, request, 1000000, 30000) catch { e => {
+    Net.close(c.socket)
+    fail Down("${url.host} does not answer: ${e}")
+  } }
+  http.close(got.connection)
+  got.reply
+}
+
+// Trades one token for another. An outage gets `tries` more tries, after 0.1, 0.2 and 0.4 seconds.
+fn posted(url: http.Url, kind: Str, body: Bytes, tries: Int) -> http.Reply needs Clock, Files, Net, Process, Random fails Trouble {
+  let reply = fetched("POST", url, [pair("Content-Type", kind)], body) catch {
+    Barred(why) => fail Barred(why)
+    Down(why) => {
+      if tries == 0 { fail Down(why) }
+      http.Reply { status: 503, headers: [], body: empty_bytes(), reusable: false }
+    }
+  }
+  if tries > 0 && (reply.status >= 500 || reply.status == 408 || reply.status == 429) {
+    let _ = Process.run(["sleep", "0.${shift_left(1, 3 - tries)}"])
+    posted(url, kind, body, tries - 1)?
+  } else {
+    reply
+  }
+}
+
+// The JSON in a reply. Of a refusal, only the code is shown, since the rest may repeat the token.
+fn answered(r: http.Reply, who: Str) -> json.Value fails Trouble {
+  let said = json.parse(r.body.copy_text(0, r.body.byte_count())) catch { _ => json.Null }
+  if !is_done(r) {
+    let code = json.text(said, "error").or("")
+    let is_code = for i in 0..code.size() with fine = code != "" && code.size() <= 64 { fine && (code.byte(i) == 95 || code.byte(i) >= 97 && code.byte(i) <= 122) }
+    let how = if is_code { "${r.status}, ${code}" } else { "${r.status}" }
+    fail if [400, 401, 403].contains(r.status) { Barred("${who} refused to sign this machine in (${how})") } else { Down("${who} answered ${how}") }
+  }
+  if said == json.Null { fail Down("the answer of ${who} is not JSON") }
+  said
+}
+
+fn pair(name: Str, value: Str) -> http.Header { http.Header { name, value } }
+
+test "what a token says" {
+  let token = "e30.${base64.encode(empty_bytes().push_text("{\"aud\":\"a\",\"exp\":12.5}"))}.x"
+  assert json.text(token_claims(token), "aud") == Some("a") && seconds_in(token_claims(token), "exp") == Some(12)
+  for wrong in ["", "a", "a.b.c", "a.!.c", "a.e30"] { assert seconds_in(token_claims(wrong), "exp") == None }
+}
+
+test "a form" {
+  assert form([pair("a", "b c&d=é"), pair("e", "x-._~1")]) == empty_bytes().push_text("a=b%20c%26d%3d%c3%a9&e=x-._~1")
+}
+
+test "secrets only go where nobody listens" {
+  let show = for a in ["https://a/b?c=d", "http://localhost:1/x", "http://a/b", "a", ""] with out = [] {
+    out.push((secret_url("A", a) catch { _ => http.Url { secure: false, host: "", port: 0, path: "" } }).path)
+  }
+  assert show == ["/b?c=d", "/x", "", "", ""]
+}

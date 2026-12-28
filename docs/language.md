@@ -178,6 +178,7 @@ fn status(address: Str) -> Int needs Clock, Files, Net, Random fails http.Error 
 | Module | What it has |
 |---|---|
 | `ascii` | `lower(byte)`, `lowercase(text)`, `same(a, b)` which ignores capitals, `is_letter(byte)`, `is_digit(byte)`, `number(text, base) -> Option<Int>` |
+| `base64` | `encode(bytes) -> Str`, `decode(text) -> Option<Bytes>`, which also reads the alphabet for addresses |
 | `crypt` | `lock(key, nonce, extra, data)` and `unlock(..) -> Option<Bytes>` with ChaCha20-Poly1305; `public_key(secret)` and `agreed(secret, other) -> Option<Bytes>` with X25519; `same(a, b)` for secrets |
 | `dns` | `addresses(host, timeout_ms) -> List<Bytes>`, best one first; `address(text) -> Option<Bytes>` for one like `127.0.0.1` |
 | `grpc` | `connect(url, headers, roots, limit, timeout_ms) -> Channel`, `ask(channel, method, messages, deadline) -> Received` for one answer, `start(channel, method, messages, deadline) -> Channel` and `next(channel, deadline) -> Received` for several, `close(channel)`. An event is a `Message(bytes)` or `Ended(status)` |

@@ -6,6 +6,7 @@
 // UNAUDITED. No cryptographer has looked at this.
 
 use ascii
+use base64
 use dns
 use hash
 use signature
@@ -44,25 +45,12 @@ pub fn server_key(chain: List<Bytes>, roots: List<Bytes>, host: Str, now: Int) -
 pub fn from_pem(text: Str) -> List<Bytes> {
   let parts = text.split("-----BEGIN CERTIFICATE-----")
   for i in 1..parts.len() with out = [] {
-    let data = from_base64(parts[i].split("-----END")[0])
-    if data.byte_count() == 0 { out } else { out.push(data) }
+    match base64.decode(parts[i].split("-----END")[0]) {
+      Some(data) => if data.byte_count() == 0 { out } else { out.push(data) }
+      None => out
+    }
   }
 }
-
-fn from_base64(s: Str) -> Bytes {
-  let start = Digits { out: empty_bytes(), some: 0, bits: 0 }
-  (for i in 0..s.size() with d = start {
-    let c = s.byte(i)
-    let v = if c >= 65 && c <= 90 { c - 65 } else if c >= 97 && c <= 122 { c - 71 } else if c >= 48 && c <= 57 { c + 4 } else if c == 43 { 62 } else if c == 47 { 63 } else { -1 }
-    if v < 0 {
-      d
-    } else {
-      let some = bit_and(d.some, 255) * 64 + v
-      if d.bits < 2 { Digits { ..d, some, bits: d.bits + 6 } } else { Digits { out: d.out.push_bytes(bit_and(shift_right(some, d.bits - 2), 255), 1), some, bits: d.bits - 2 } }
-    }
-  }).out
-}
-struct Digits { out: Bytes, some: Int, bits: Int }
 
 // ---- DER ----
 

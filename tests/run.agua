@@ -36,7 +36,7 @@ fn verdict(name: Str, ok: Bool, ran: Ran) -> Int needs Console {
 fn has_text(whole: Str, part: Str) -> Bool { whole.split(part).len() > 1 }
 
 fn own_tests(under: Under) -> Int needs Console, Files, Process fails FileError {
-  let paths = ["tests/semantics.agua", "tests/modules.agua", "compiler", "std/ascii", "std/hash", "std/crypt", "std/signature", "std/x509", "std/tls", "std/dns", "std/http", "std/http2", "std/json", "std/protobuf", "std/grpc", "examples/hello.agua", "examples/bank.agua", "examples/tree.agua"]
+  let paths = ["tests/semantics.agua", "tests/modules.agua", "compiler", "std/ascii", "std/base64", "std/hash", "std/crypt", "std/signature", "std/x509", "std/tls", "std/dns", "std/http", "std/http2", "std/json", "std/protobuf", "std/grpc", "examples/hello.agua", "examples/bank.agua", "examples/tree.agua"]
   for path in paths with failed = 0 {
     let ran = agua(under, ["test", path])?
     failed + verdict("agua test ${path}", ran.status == 0, ran)
@@ -241,6 +241,7 @@ fn network(under: Under) -> Int needs Console, Files, Process fails FileError {
       failed + verdict("talks HTTP to a server${if how == [] { "" } else { ", through clang" }}", ran == Ran { status: 0, output: expected }, ran)
     } + remote(under, "http://localhost:${port}")? + remote_secure(under, "https://localhost:${secure}")?
       + remote_grpc(under, Files.read("${folder}/port-grpc")?, Files.read("${folder}/port-grpcs")?)?
+      + signing_in(under, "http://localhost:${port}", "grpc://localhost:${Files.read("${folder}/port-grpc")?}")?
       + tuist(under, "TUIST_URL=http://localhost:${port}", "TUIST_CACHE_ENDPOINT=http://localhost:${Files.read("${folder}/port-grpc")?}")?
   }
   let _ = Process.run(["sh", "-c", "kill \$(cat \"\$0/server\")", folder])
@@ -315,7 +316,7 @@ fn remote_grpc(under: Under, port: Str, secure: Str) -> Int needs Console, Files
     Sharing { name: "a passed test is shared", at: "a", args: [cache] ++ again, status: 0, says: "from the remote cache\n${passed}" },
     Sharing { name: "damaged data is not used", at: "spoiled", args: [cache] ++ again, status: 0, says: passed },
     Sharing { name: "damaged data is still not used", at: "spoiled", args: [cache] ++ again, status: 0, says: passed },
-    Sharing { name: "a refusal is an error", at: "secret", args: [cache, "AGUA_REMOTE_CACHE_TOKEN=x"] ++ again, status: 2, says: "the remote server refused this machine; check its token and headers: gRPC status 16, who are you\n" },
+    Sharing { name: "a refusal is an error", at: "secret", args: [cache, "AGUA_REMOTE_CACHE_TOKEN=x"] ++ again, status: 2, says: "the remote server refused this machine; check how it signs in: gRPC status 16, who are you\n" },
     Sharing { name: "a worker runs a test", at: "a", args: [worker] ++ again, status: 0, says: away },
     Sharing { name: "a worker's result is shared", at: "a", args: [worker] ++ again, status: 0, says: "from the remote cache\n${passed}" },
     Sharing { name: "another platform is other work", at: "a", args: [worker, "AGUA_REMOTE_PLATFORM=OSFamily=linux,Arch=any"] ++ again, status: 0, says: away },
@@ -325,7 +326,7 @@ fn remote_grpc(under: Under, port: Str, secure: Str) -> Int needs Console, Files
     Sharing { name: "a full queue is waited for", at: "busy", args: [worker] ++ again, status: 0, says: away },
     Sharing { name: "a damaged result of a worker is an error", at: "spoiled", args: [worker] ++ again, status: 2, says: "remote execution failed: the output of the worker is damaged or gone\n" },
     Sharing { name: "a worker without clang is an error", at: "bare", args: [worker] ++ again, status: 2, says: "ran on a remote worker\nthe remote worker has no clang" },
-    Sharing { name: "a hidden token is an error", at: "a", args: [worker, "AGUA_REMOTE_CACHE_TOKEN="] ++ again, status: 2, says: "remote execution needs a token" },
+    Sharing { name: "a hidden token is an error", at: "a", args: [worker, "AGUA_REMOTE_CACHE_TOKEN="] ++ again, status: 2, says: "remote execution failed: AGUA_REMOTE_CACHE_TOKEN is empty" },
     Sharing { name: "a worker is reached over TLS", at: "secret", args: ["AGUA_REMOTE_EXECUTION=grpcs://localhost:${secure}", "SSL_CERT_FILE=tests/tls/root.pem", "AGUA_REMOTE_HEADERS=authorization=Bearer sesame"] ++ again, status: 0, says: away },
   ]
   let through = Under { ..under, agua: "env" }
@@ -342,25 +343,83 @@ fn remote_grpc(under: Under, port: Str, secure: Str) -> Int needs Console, Files
   failed + verdict("gRPC: a worker builds the same program", same, there)
 }
 
+// Ways to sign in that are not Tuist's. `/secret` and the instance `secret` already have the result from the checks before.
+fn signing_in(under: Under, server: Str, grpc: Str) -> Int needs Console, Files, Process fails FileError {
+  let passed = "ok    f: held for 500 inputs\n\n1 passed, 0 failed\n"
+  let hit = "from the remote cache\n${passed}"
+  let run = [under.agua, "test", "${under.folder}/good.agua"]
+  let job = ["AGUA_REMOTE_AUTH=oidc", "ACTIONS_ID_TOKEN_REQUEST_URL=${server}/identity?v=1", "ACTIONS_ID_TOKEN_REQUEST_TOKEN=runner"]
+  let issuer = "AGUA_OIDC_SERVER=${server}/issuer"
+  let secret = "AGUA_REMOTE_CACHE=${server}/secret"
+  // Its `aud` is ["x", "agua"].
+  let own = "AGUA_OIDC_TOKEN=e30.eyJhdWQiOlsieCIsImFndWEiXX0.x"
+  let basic = ["AGUA_REMOTE_AUTH=basic", "AGUA_REMOTE_USER=me", "AGUA_REMOTE_PASSWORD=pass:word"]
+  let worker = ["AGUA_REMOTE_EXECUTION=${grpc}", "AGUA_REMOTE_INSTANCE=slow"]
+  let all = [
+    Sharing { name: "a name and password are sent", at: "AGUA_REMOTE_CACHE=${server}/basic", args: basic ++ run, status: 0, says: passed },
+    Sharing { name: "a name and password open the cache", at: "AGUA_REMOTE_CACHE=${server}/basic", args: basic ++ run, status: 0, says: hit },
+    Sharing { name: "a missing password turns the cache off", at: secret, args: ["AGUA_REMOTE_AUTH=basic", "AGUA_REMOTE_USER=me"] ++ run, status: 0, says: "the remote cache is not used: AGUA_REMOTE_PASSWORD is not set\n${passed}" },
+    Sharing { name: "a missing token turns the cache off", at: secret, args: ["AGUA_REMOTE_AUTH=bearer"] ++ run, status: 0, says: "the remote cache is not used: AGUA_REMOTE_CACHE_TOKEN is not set\n${passed}" },
+    Sharing { name: "an unknown way is an error", at: secret, args: ["AGUA_REMOTE_AUTH=magic"] ++ run, status: 2, says: "AGUA_REMOTE_AUTH has to be bearer, basic or oidc\n" },
+    Sharing { name: "two ways at once are an error", at: secret, args: basic ++ ["AGUA_REMOTE_HEADERS=authorization=x"] ++ run, status: 2, says: "AGUA_REMOTE_HEADERS cannot have `authorization`" },
+    Sharing { name: "the identity of a job opens the cache", at: secret, args: job ++ run, status: 0, says: hit },
+    Sharing { name: "an identity that the job has already", at: secret, args: ["AGUA_REMOTE_AUTH=oidc", own, "AGUA_OIDC_AUDIENCE=agua"] ++ run, status: 0, says: hit },
+    Sharing { name: "an identity for someone else is an error", at: secret, args: ["AGUA_REMOTE_AUTH=oidc", own] ++ run, status: 2, says: "AGUA_OIDC_TOKEN is not for ${server}, " },
+    Sharing { name: "no identity turns the cache off", at: secret, args: ["AGUA_REMOTE_AUTH=oidc"] ++ run, status: 0, says: "the remote cache is not used: nothing here says who this job is" },
+    Sharing { name: "no identity stops remote work", at: "AGUA_REMOTE_EXECUTION=${grpc}", args: ["AGUA_REMOTE_AUTH=oidc"] ++ run, status: 2, says: "remote execution failed: nothing here says who this job is" },
+    Sharing { name: "an identity does not travel without TLS", at: "AGUA_REMOTE_CACHE=http://example.com", args: job ++ run, status: 2, says: "AGUA_REMOTE_CACHE has no TLS" },
+    Sharing { name: "an identity is traded for a token", at: secret, args: job ++ [issuer, "AGUA_OIDC_RESOURCE=a b&c"] ++ run, status: 0, says: hit },
+    Sharing { name: "an identity is exchanged for a token", at: secret, args: job ++ ["AGUA_OIDC_SERVER=${server}/plain", "AGUA_OIDC_GRANT=token-exchange"] ++ run, status: 0, says: hit },
+    Sharing { name: "a way that the server does not support", at: secret, args: job ++ ["AGUA_OIDC_SERVER=${server}/plain"] ++ run, status: 2, says: "the authorization server does not support urn:ietf:params:oauth:grant-type:jwt-bearer" },
+    Sharing { name: "a server with another name gets no identity", at: secret, args: job ++ ["AGUA_OIDC_SERVER=${server}/liar"] ++ run, status: 2, says: "the server at AGUA_OIDC_SERVER calls itself by another name\n" },
+    Sharing { name: "a refused identity is an error without its reason", at: secret, args: job ++ [issuer, "AGUA_OIDC_SCOPE=none"] ++ run, status: 2, says: "the authorization server refused to sign this machine in (400, invalid_grant)\n" },
+    Sharing { name: "an outage is tried again", at: secret, args: job ++ [issuer, "AGUA_OIDC_SCOPE=late"] ++ run, status: 0, says: hit },
+    Sharing { name: "a token that ended early is replaced", at: secret, args: job ++ [issuer, "AGUA_OIDC_SCOPE=ended"] ++ run, status: 0, says: hit },
+    Sharing { name: "a token is replaced before it ends", at: worker[0], args: job ++ [worker[1], issuer, "AGUA_OIDC_SCOPE=short"] ++ run, status: 0, says: "ran on a remote worker\n${passed}" },
+    Sharing { name: "work goes on after a token ended early", at: worker[0], args: job ++ [worker[1], issuer, "AGUA_OIDC_SCOPE=ended-work"] ++ run, status: 0, says: hit },
+    Sharing { name: "a result is stored after a token ended early", at: "AGUA_REMOTE_CACHE=${grpc}", args: job ++ [worker[1], issuer, "AGUA_OIDC_SCOPE=ended-cache"] ++ run, status: 0, says: passed },
+    Sharing { name: "that result is found", at: "AGUA_REMOTE_CACHE=${grpc}", args: job ++ [worker[1], issuer] ++ run, status: 0, says: hit },
+    Sharing { name: "the identity of a job opens a server with gRPC", at: worker[0], args: job ++ [worker[1]] ++ run, status: 0, says: hit },
+  ]
+  for s in all with failed = 0 {
+    let ran = agua(Under { ..under, agua: "env" }, ["AMP_ORB=", s.at] ++ s.args)?
+    failed + verdict("sign-in: ${s.name}", ran.status == s.status && ran.output.starts_with(s.says), ran)
+  }
+}
+
 // Finding the machines of a Tuist project, which `at` names.
 fn tuist(under: Under, server: Str, near: Str) -> Int needs Console, Files, Process fails FileError {
   let passed = "ok    f: held for 500 inputs\n\n1 passed, 0 failed\n"
   let run = [under.agua, "test", "${under.folder}/good.agua"]
   let token = "TUIST_TOKEN=sesame"
+  // Stand-ins for the command lines of Amp and Tuist, which check what they are asked.
+  let make = [
+    "mkdir \"\$0\" && cd \"\$0\" || exit 1",
+    "printf '#!/bin/sh\\n[ \"\$*\" = \"orb id-token --audience https://tuist.dev\" ] && echo orb\\n' >amp",
+    "printf '#!/bin/sh\\n[ \"\$*\" = \"auth token --url %s\" ] && echo sesame\\n' \"\$1\" >tuist",
+    "chmod +x amp tuist",
+  ].join("\n")
+  let _ = Process.run(["sh", "-c", make, "${under.folder}/tools", server.slice(10, server.size())])
+  let tools = "PATH=${under.folder}/tools:${Process.variable("PATH").or("")}"
   let all = [
     Sharing { name: "nothing is shared yet", at: "AGUA_REMOTE_CACHE=tuist://acme/app", args: [token] ++ run, status: 0, says: passed },
     Sharing { name: "a passed test is shared", at: "AGUA_REMOTE_CACHE=tuist://acme/app", args: [token] ++ run, status: 0, says: "from the remote cache\n${passed}" },
     Sharing { name: "a cache nearby is used without asking", at: "AGUA_REMOTE_CACHE=tuist://acme/app", args: [token, near, "TUIST_URL=http://127.0.0.1:1"] ++ run, status: 0, says: "from the remote cache\n${passed}" },
     Sharing { name: "a worker runs a test", at: "AGUA_REMOTE_EXECUTION=tuist://acme/app", args: [token] ++ run, status: 0, says: "ran on a remote worker\n${passed}" },
-    Sharing { name: "work goes on without a cache", at: "AGUA_REMOTE_CACHE=tuist://acme/app", args: [token, "TUIST_URL=http://127.0.0.1:1"] ++ run, status: 0, says: "the remote cache is not used: Tuist cannot be reached" },
+    Sharing { name: "work goes on without a cache", at: "AGUA_REMOTE_CACHE=tuist://acme/app", args: [token, "TUIST_URL=http://127.0.0.1:1"] ++ run, status: 0, says: "the remote cache is not used: 127.0.0.1 cannot be reached" },
     Sharing { name: "a hidden token turns the cache off", at: "AGUA_REMOTE_CACHE=tuist://acme/app", args: ["TUIST_TOKEN="] ++ run, status: 0, says: "the remote cache is not used: TUIST_TOKEN is empty\n${passed}" },
     Sharing { name: "a wrong token is an error", at: "AGUA_REMOTE_CACHE=tuist://acme/app", args: ["TUIST_TOKEN=x"] ++ run, status: 2, says: "Tuist refused TUIST_TOKEN (401)\n" },
     Sharing { name: "an unknown project is an error", at: "AGUA_REMOTE_EXECUTION=tuist://acme/none", args: [token] ++ run, status: 2, says: "Tuist knows no such account or project (404)\n" },
     Sharing { name: "the token is not sent without TLS", at: "AGUA_REMOTE_EXECUTION=tuist://acme/away", args: [token] ++ run, status: 2, says: "the address that Tuist gave has no TLS" },
+    Sharing { name: "the identity of a job opens the cache", at: "AGUA_REMOTE_CACHE=tuist://acme/app", args: ["TUIST_OIDC_TOKEN=job"] ++ run, status: 0, says: "from the remote cache\n${passed}" },
+    Sharing { name: "an identity that Tuist does not know is an error", at: "AGUA_REMOTE_CACHE=tuist://acme/app", args: ["TUIST_OIDC_TOKEN=x"] ++ run, status: 2, says: "Tuist refused to sign this machine in (401)\n" },
+    Sharing { name: "the identity of an orb names the account", at: "AGUA_REMOTE_EXECUTION=tuist://acme/app", args: [tools, "AMP_ORB=1"] ++ run, status: 0, says: "from the remote cache\n${passed}" },
+    Sharing { name: "the session of the command line opens the cache", at: "AGUA_REMOTE_CACHE=tuist://acme/app", args: [tools] ++ run, status: 0, says: "from the remote cache\n${passed}" },
+    Sharing { name: "nobody signed in turns the cache off", at: "AGUA_REMOTE_CACHE=tuist://acme/app", args: ["TUIST_URL=http://localhost:1", tools] ++ run, status: 0, says: "the remote cache is not used: this machine is not signed in to Tuist" },
     Sharing { name: "another cache does not fit", at: "AGUA_REMOTE_EXECUTION=tuist://acme/app", args: [token, "AGUA_REMOTE_CACHE=grpc://localhost:1"] ++ run, status: 2, says: "Tuist's workers only read from Tuist's cache" },
   ]
   for s in all with failed = 0 {
-    let ran = agua(Under { ..under, agua: "env" }, ["-u", "TUIST_CACHE_ENDPOINT", server, s.at] ++ s.args)?
+    let ran = agua(Under { ..under, agua: "env" }, ["-u", "TUIST_CACHE_ENDPOINT", "-u", "TUIST_TOKEN", "AMP_ORB=", server, s.at] ++ s.args)?
     failed + verdict("Tuist: ${s.name}", ran.status == s.status && ran.output.starts_with(s.says), ran)
   }
 }

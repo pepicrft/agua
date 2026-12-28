@@ -82,14 +82,14 @@ Machines can share passed tests and optimized programs, which are what takes lon
 | Variable | Meaning |
 |---|---|
 | `AGUA_REMOTE_CACHE` | The address, such as `http://localhost:8080` or `grpcs://example.com`. Without it, nothing is shared |
-| `AGUA_REMOTE_CACHE_TOKEN` | Sent as a bearer token, with TLS or to this machine. If it is set but empty, the cache is not used |
+| `AGUA_REMOTE_CACHE_TOKEN` | Sent as a bearer token. Other ways are under [Sign in](#sign-in) |
 | `AGUA_REMOTE_CACHE_READ_ONLY` | `1` uses results without storing any, for jobs that run code nobody has reviewed |
 | `AGUA_REMOTE_HEADERS` | More headers to send, as `name=value,name=value`. They need TLS too |
 | `AGUA_REMOTE_INSTANCE` | The area to use on a server with gRPC, if it has several |
 | `SSL_CERT_FILE` | The authorities to trust for TLS, instead of those of the machine |
 
 `agua test` and `agua build --optimize` say `from the remote cache` when they did not have to work. If the server cannot be
-reached, they work as usual. If it refuses the token, they stop. Whoever can write to the cache decides what everyone else
+reached, they work as usual. If it refuses to let this machine in, they stop. Whoever can write to the cache decides what everyone else
 gets from it.
 
 ### Work on other machines
@@ -106,11 +106,37 @@ AGUA_REMOTE_EXECUTION=grpcs://example.com AGUA_REMOTE_PLATFORM=OSFamily=linux ag
 | `AGUA_REMOTE_EXECUTION` | The address, with `grpc://` or `grpcs://` |
 | `AGUA_REMOTE_PLATFORM` | Which worker to ask for, as `name=value,name=value`. The service says which names it knows |
 
-The token, headers and instance are those above. Files go through `AGUA_REMOTE_CACHE`, or through the same server if that is not
+The way to sign in, the headers and the instance are those above. Files go through `AGUA_REMOTE_CACHE`, or through the same server if that is not
 set. Workers need `sh` and clang. For `agua build --optimize`, they must also run the same system as this machine. Work that
 takes longer than 10 minutes is stopped. If something goes wrong, the command fails and does not run here instead.
 
 Sending work only pays off when it takes long: one function compiles faster than a message travels.
+
+### Sign in
+
+`AGUA_REMOTE_AUTH` says how this machine signs in to the servers above. It works the same with any of them, and has the ways that
+[Struo](https://struo.run/docs/guide/infrastructure/reapi#authentication) has:
+
+| `AGUA_REMOTE_AUTH` | What is sent |
+|---|---|
+| `bearer` | `AGUA_REMOTE_CACHE_TOKEN`. This is the default if that is set |
+| `basic` | `AGUA_REMOTE_USER` and `AGUA_REMOTE_PASSWORD` |
+| `oidc` | A token that names the CI job it runs in, so there is no key to store |
+
+If a variable is missing or empty, Agua does not ask without a name: the cache is not used, and remote work fails. Everything
+here is only sent with TLS or to this machine.
+
+With `oidc`, the token comes from `AGUA_OIDC_TOKEN` if the job made one itself, as in GitLab, or else from GitHub Actions, which
+needs `permissions: id-token: write`, or from an Amp orb. It is for the address of the server, unless `AGUA_OIDC_AUDIENCE` names
+something else. Agua gets another one before it ends, and once more if the server refuses it.
+
+Some services want that token traded for one of their own. Name their authorization server, and Agua finds out the rest:
+
+| Variable | Meaning |
+|---|---|
+| `AGUA_OIDC_SERVER` | The issuer, such as `https://auth.example.com` |
+| `AGUA_OIDC_GRANT` | `jwt-bearer` (RFC 7523), which is the default, or `token-exchange` (RFC 8693) |
+| `AGUA_OIDC_RESOURCE`, `AGUA_OIDC_SCOPE` | Sent along, if the service asks for them |
 
 ### Use Tuist
 
@@ -118,13 +144,14 @@ Sending work only pays off when it takes long: one function compiles faster than
 workers:
 
 ```sh
-export TUIST_TOKEN=... # an account token
+tuist auth login
 AGUA_REMOTE_CACHE=tuist://account/project agua test FILE
 AGUA_REMOTE_EXECUTION=tuist://account/project agua test FILE
 ```
 
 The first line shares results, and the second runs the work on Tuist's Linux workers, which the account needs to have enabled.
-Agua does not read the session of `tuist auth login` yet. `TUIST_URL` names another server, and `TUIST_CACHE_ENDPOINT` a cache in the
+In CI, no login is needed: Agua signs in with the identity of the job on GitHub Actions, CircleCI, Bitrise and in Amp orbs, or with
+`TUIST_OIDC_TOKEN` for the account in `TUIST_OIDC_ACCOUNT`. `TUIST_TOKEN` comes before all of these. `TUIST_URL` names another server, and `TUIST_CACHE_ENDPOINT` a cache in the
 same network. The token is sent to that one even without TLS.
 
 The TLS in all of this is written in Agua and **unaudited**. See the [design notes](docs/design.md#how-tls-is-kept-small).

@@ -31,12 +31,13 @@ fn digest_in(fields: List<protobuf.Field>, id: Int) -> Digest fails Trouble {
 
 fn grpc_message() -> Int { 5000000 }
 
-fn dialed(r: Remote, timeout_ms: Int) -> grpc.Channel needs Clock, Files, Net, Random fails Trouble {
-  grpc.connect(r.url, r.headers, r.roots, grpc_message(), timeout_ms) catch { e => fail Down("${e}") }
+fn dialed(remote: Remote, timeout_ms: Int) -> grpc.Channel needs Clock, Files, Net, Process, Random fails Trouble {
+  let r = current(remote)?
+  grpc.connect(r.url, all_headers(r), r.roots, grpc_message(), timeout_ms) catch { e => fail Down("${e}") }
 }
 
 fn trouble_of(s: grpc.Status) -> Trouble {
-  if s.code == 7 || s.code == 16 { Barred("the remote server refused this machine; check its token and headers: ${said_by(s)}") } else { Down(said_by(s)) }
+  if s.code == 7 || s.code == 16 { Barred("the remote server refused this machine; check how it signs in: ${said_by(s)}") } else { Down(said_by(s)) }
 }
 
 fn said_by(s: grpc.Status) -> Str { if s.why == "" { "gRPC status ${s.code}" } else { "gRPC status ${s.code}, ${s.why}" } }
@@ -194,14 +195,29 @@ fn kept_result(c: grpc.Channel, r: Remote, action: Digest) -> Remembered needs C
 // Such a result has a name that no real action has, so a worker never takes it for its own.
 fn local_action(key: Str) -> Digest { digest_of(empty_bytes().push_text("agua local 1 ${key}")) }
 
-fn recall_grpc(s: Shared) -> Recalled needs Clock, Console, Files, Net, Random fails Str {
-  recalled_grpc(s) catch {
+fn recall_grpc(s: Shared) -> Recalled needs Clock, Console, Files, Net, Process, Random fails Str {
+  let found = recalled_grpc(s) catch {
     Barred(why) => fail why
     Down(why) => not_used(why)
   }
+  found
 }
 
-fn recalled_grpc(s: Shared) -> Recalled needs Clock, Files, Net, Random fails Trouble {
+// What a refusal leaves to try: the same with another pass, if there is one.
+fn another(r: Remote, why: Str) -> Remote needs Clock, Files, Net, Process, Random fails Trouble {
+  if !can_renew(r) { fail Barred(why) }
+  signed_again(r)?
+}
+
+fn recalled_grpc(s: Shared) -> Recalled needs Clock, Files, Net, Process, Random fails Trouble {
+  let found = recalled_once(s) catch {
+    Barred(why) => recalled_once(Shared { ..s, remote: another(s.remote, why)? })?
+    Down(why) => fail Down(why)
+  }
+  found
+}
+
+fn recalled_once(s: Shared) -> Recalled needs Clock, Files, Net, Process, Random fails Trouble {
   let kept = kept_result(dialed(s.remote, remote_timeout())?, s.remote, local_action(s.key))?
   grpc.close(kept.channel)
   match kept.outcome {
@@ -216,7 +232,7 @@ fn recalled_grpc(s: Shared) -> Recalled needs Clock, Files, Net, Random fails Tr
 }
 
 // What went wrong, or nothing.
-fn stored_grpc(s: Shared, data: Bytes) -> Str needs Clock, Files, Net, Random {
+fn stored_grpc(s: Shared, data: Bytes) -> Str needs Clock, Files, Net, Process, Random {
   let problem = store_grpc(s, data) catch {
     Barred(why) => why
     Down(why) => why
@@ -224,7 +240,15 @@ fn stored_grpc(s: Shared, data: Bytes) -> Str needs Clock, Files, Net, Random {
   problem
 }
 
-fn store_grpc(s: Shared, data: Bytes) -> Str needs Clock, Files, Net, Random fails Trouble {
+fn store_grpc(s: Shared, data: Bytes) -> Str needs Clock, Files, Net, Process, Random fails Trouble {
+  let done = store_once(s, data) catch {
+    Barred(why) => store_once(Shared { ..s, remote: another(s.remote, why)? }, data)?
+    Down(why) => fail Down(why)
+  }
+  done
+}
+
+fn store_once(s: Shared, data: Bytes) -> Str needs Clock, Files, Net, Process, Random fails Trouble {
   let c = write_blobs(dialed(s.remote, remote_timeout())?, s.remote, [data])?
   let d = digest_of(data)
   let result = if s.kind == "stdout" { put_digest(empty_bytes(), 6, d) } else {
@@ -273,7 +297,16 @@ fn run_errand(w: Worker, j: Errand) -> Worked needs Clock, Console, Files, Net, 
   outcome
 }
 
+// Going through all of it again after a refusal is cheap, because the server knows the result of work that it finished.
 fn errand_done(w: Worker, j: Errand) -> Worked needs Clock, Console, Files, Net, Process, Random fails Trouble {
+  let outcome = errand_once(w, j) catch {
+    Barred(why) => errand_once(Worker { ..w, cache: another(w.cache, why)?, server: another(w.server, why)? }, j)?
+    Down(why) => fail Down(why)
+  }
+  outcome
+}
+
+fn errand_once(w: Worker, j: Errand) -> Worked needs Clock, Console, Files, Net, Process, Random fails Trouble {
   let action = action_of(w, j)
   let kept = kept_result(dialed(w.cache, remote_timeout())?, w.cache, action.digest)?
   match kept.outcome {
@@ -349,7 +382,7 @@ fn again(r: Remote, ask: Bytes, name: Str, failures: Int, deadline: Int) -> List
   worked(r, ask, name, failures, deadline)?
 }
 
-fn listened(r: Remote, ask: Bytes, name: Str, deadline: Int) -> Progress needs Clock, Files, Net, Random {
+fn listened(r: Remote, ask: Bytes, name: Str, deadline: Int) -> Progress needs Clock, Files, Net, Process, Random {
   let p = listen(r, ask, name, deadline) catch {
     Barred(why) => Progress { name, answer: None, status: grpc.Status { code: 16, why } }
     Down(why) => Progress { name, answer: None, status: grpc.Status { code: 14, why } }
@@ -357,7 +390,7 @@ fn listened(r: Remote, ask: Bytes, name: Str, deadline: Int) -> Progress needs C
   p
 }
 
-fn listen(r: Remote, ask: Bytes, name: Str, deadline: Int) -> Progress needs Clock, Files, Net, Random fails Trouble {
+fn listen(r: Remote, ask: Bytes, name: Str, deadline: Int) -> Progress needs Clock, Files, Net, Process, Random fails Trouble {
   let c = dialed(r, 60000)?
   let method = action_service(if name == "" { "Execution/Execute" } else { "Execution/WaitExecution" })
   let message = if name == "" { ask } else { protobuf.put_text(empty_bytes(), 1, name) }

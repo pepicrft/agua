@@ -1,0 +1,50 @@
+// Bytes as letters, after RFC 4648.
+
+pub fn encode(b: Bytes) -> Str {
+  let out = for i in 0..(b.byte_count() + 2) / 3 with out = empty_bytes() {
+    let left = b.byte_count() - i * 3
+    let at = byte_or_zero(b, i * 3) * 65536 + byte_or_zero(b, i * 3 + 1) * 256 + byte_or_zero(b, i * 3 + 2)
+    let two = out.push_bytes(letter(at / 262144), 1).push_bytes(letter(at / 4096 % 64), 1)
+    let three = two.push_bytes(if left > 1 { letter(at / 64 % 64) } else { 61 }, 1)
+    three.push_bytes(if left > 2 { letter(at % 64) } else { 61 }, 1)
+  }
+  out.copy_text(0, out.byte_count())
+}
+
+fn byte_or_zero(b: Bytes, i: Int) -> Int { if i < b.byte_count() { b.byte_at(i) } else { 0 } }
+
+fn letter(v: Int) -> Int {
+  if v < 26 { v + 65 } else if v < 52 { v + 71 } else if v < 62 { v - 4 } else if v == 62 { 43 } else { 47 }
+}
+
+// Reads both alphabets, the usual one and that for addresses. `=` at the end may be missing, and line breaks do not count.
+pub fn decode(s: Str) -> Option<Bytes> {
+  let start = Digits { out: empty_bytes(), some: 0, bits: 0, ended: false, fine: true }
+  let d = for i in 0..s.size() with d = start {
+    let c = s.byte(i)
+    let v = value(c)
+    if c == 10 || c == 13 {
+      d
+    } else if c == 61 {
+      Digits { ..d, ended: true }
+    } else if v < 0 || d.ended {
+      Digits { ..d, fine: false }
+    } else {
+      let some = d.some * 64 + v
+      if d.bits < 2 {
+        Digits { ..d, some, bits: d.bits + 6 }
+      } else {
+        let rest = shift_left(1, d.bits - 2)
+        Digits { ..d, out: d.out.push_bytes(some / rest, 1), some: some % rest, bits: d.bits - 2 }
+      }
+    }
+  }
+  // One letter alone holds no byte, and what is left over of the last one has to be zero.
+  if d.fine && d.bits < 6 && d.some == 0 { Some(d.out) } else { None }
+}
+
+struct Digits { out: Bytes, some: Int, bits: Int, ended: Bool, fine: Bool }
+
+fn value(c: Int) -> Int {
+  if c >= 65 && c <= 90 { c - 65 } else if c >= 97 && c <= 122 { c - 71 } else if c >= 48 && c <= 57 { c + 4 } else if c == 43 || c == 45 { 62 } else if c == 47 || c == 95 { 63 } else { -1 }
+}

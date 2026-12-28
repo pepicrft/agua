@@ -1,11 +1,24 @@
 # A small server of the Remote Execution API for the network checks in tests/run.agua, which runs commands on this machine.
 # What it does wrong depends on the instance that a request names: see `Connection.execute` and `read`. It understands only
 # what Agua sends, which are headers without compression.
-import hashlib, itertools, os, socket, socketserver, struct, subprocess, tempfile, threading
+import base64, hashlib, itertools, json, os, socket, socketserver, struct, subprocess, tempfile, threading, time
 
 blobs, results, operations, seen = {}, {}, {}, set()
 names = itertools.count(1)
 SERVICE = "/build.bazel.remote.execution.v2."
+
+# Who an identity has to be for to be let in.
+audiences = set()
+
+def is_welcome(given):
+    """Whether what a request has in `Authorization` opens what is secret."""
+    token = (given or "").removeprefix("Bearer ")
+    if token.startswith("until-"):
+        return time.time() < float(token[6:])
+    if token.startswith("e30."):
+        said = json.loads(base64.urlsafe_b64decode(token.split(".")[1] + "=="))["aud"]
+        return bool(audiences & set([said] if isinstance(said, str) else said))
+    return given == "Bearer sesame"
 
 # ---- Protocol Buffers ----
 
@@ -141,7 +154,7 @@ class Connection(socketserver.BaseRequestHandler):
             messages.append(fields(body[at + 5:at + 5 + size]))
             at += 5 + size
         self.stream, self.started = stream, False
-        self.authorized = headers.get("authorization") == "Bearer sesame"
+        self.authorized = is_welcome(headers.get("authorization"))
         self.account = headers.get("x-tuist-account-handle")
         method = headers[":path"].removeprefix(SERVICE).split("/")[-1]
         status = (0, "")
@@ -165,7 +178,7 @@ class Connection(socketserver.BaseRequestHandler):
 
     def instance(self, request):
         instance = one(request, 1).decode()
-        if instance == "secret" and not self.authorized:
+        if instance in ("secret", "slow") and not self.authorized:
             raise Failed(16, "who%20are%0Ayou")
         if instance == "app" and not (self.authorized and self.account == "acme"):
             raise Failed(7, "")
@@ -203,6 +216,7 @@ class Connection(socketserver.BaseRequestHandler):
 
     def Read(self, messages):
         name = one(messages[0], 1).decode().split("/")
+        self.instance({1: [name[0].encode()]})
         if name[-2] not in blobs:
             raise Failed(5, "")
         data = blobs[name[-2]]
@@ -221,6 +235,8 @@ class Connection(socketserver.BaseRequestHandler):
         seen.add((instance, action))
         if instance == "busy" and first:
             raise Failed(8, "the queue is full")
+        if instance == "slow":
+            time.sleep(2.5)
         if instance == "bare":
             code, result = 125, put(4, 125)
         else:

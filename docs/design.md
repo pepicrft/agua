@@ -113,6 +113,24 @@ use the network. There is one request at a time on a connection, and headers are
 every byte, and headers match the examples in RFC 7541. It all works with NativeLink 1.10.3, and the cache also with bazel-remote
 2.6.4, whose HTTP/2 and gRPC come from other projects.
 
+## How a machine signs in
+
+`compiler/signin.agua` knows standards and no service: bearer and basic from RFC 6750 and 7617, tokens of OpenID Connect, and how
+an authorization server trades those. What only Tuist does is in `compiler/tuist.agua`, on top of the same functions. Another
+service that works by these standards needs no code in Agua.
+
+- **Settings are only read from the environment.** A repository that someone cloned cannot say where a token goes.
+- **`oidc` has to be asked for.** Otherwise every server named in `AGUA_REMOTE_CACHE` would learn who a job is.
+- **A server is checked before it gets a token.** What it says about itself has to name the same issuer and the grant, and Agua
+  follows no redirects.
+- **A refusal shows a code and nothing else**, since the rest of the answer may repeat the token.
+- **The Tuist command line renews its own session.** Its programs share one session, and each renewal ends the last token, so
+  two that renew at once sign the person out. Agua asks `tuist auth token`, which has the lock, instead of copying it.
+- **In a CI job, its identity comes before a session.** Struo looks for a session first. This way, the result does not depend on
+  a file that happens to be there.
+
+Nothing is kept between commands, so each one signs in again.
+
 ## How the standard library is linked
 
 The source of the modules is part of the compiler. A module that a file uses is compiled like the rest of the program, one

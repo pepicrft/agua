@@ -383,18 +383,18 @@ fn done_away(w: Worker, j: Errand) -> Worked needs Clock, Console, Files, Net, P
 }
 
 fn built_away(w: Worker, c: Str, flags: List<Str>) -> Bytes needs Clock, Console, Files, Net, Process, Random fails Str {
-  let o = done_away(w, Errand { c, script: compile_away(), args: [said("uname -sm").trim(), ""] ++ flags, makes_program: true })?
+  let o = done_away(w, Errand { c, script: compile_away(), args: [said("uname -sm", []).trim(), ""] ++ flags, makes_program: true })?
   match o.program {
     Some(program) => program
     None => fail "the remote worker made no program"
   }
 }
 
-// What a command for `sh` prints.
-fn said(command: Str) -> Str needs Files, Process {
+// What a command for `sh` prints, which finds `args` in `$1` and so on. Only this user can read the folder in between.
+fn said(command: Str, args: List<Str>) -> Str needs Files, Process {
   let folder = Process.temp_dir()
   let file = "${folder}/said"
-  let _ = Process.run(["sh", "-c", "{ ${command}; } >\"\$0\" 2>/dev/null", file])
+  let _ = Process.run(["sh", "-c", "{ ${command}; } >\"\$0\" 2>/dev/null </dev/null", file] ++ args)
   let text = Files.read(file) catch { _ => "" }
   for path in [file, folder] { Files.remove(path) catch { _ => () } }
   text
@@ -408,13 +408,13 @@ fn shared_result(kind: Str, c: Str, how: List<Str>) -> Option<Shared> needs Cloc
   match remote_cache()? {
     None => None
     Some(remote) => {
-      let tools = said("clang --version | head -n 2; ld -v 2>&1 | head -n 1; uname -sm; echo \"\$MACOSX_DEPLOYMENT_TARGET\"")
+      let tools = said("clang --version | head -n 2; ld -v 2>&1 | head -n 1; uname -sm; echo \"\$MACOSX_DEPLOYMENT_TARGET\"", [])
       Some(Shared { remote, key: action_key([kind, tools, "${how}", c]), kind })
     }
   }
 }
 
-fn recalled(shared: Option<Shared>) -> Recalled needs Clock, Console, Files, Net, Random fails Str {
+fn recalled(shared: Option<Shared>) -> Recalled needs Clock, Console, Files, Net, Process, Random fails Str {
   match shared {
     Some(s) => {
       let found = recall(s)?
