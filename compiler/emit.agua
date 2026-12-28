@@ -614,13 +614,13 @@ fn emit_expr(e: TExpr, tail: Bool) -> Str needs Writing {
         None => ()
       }
       Writing.line("}")
-      t
+      if ty == TyNever { "0" } else { t }
     }
     KMatch(subject, cases) => {
       let s = borrow(subject)
       let t = hold(ty, "0")
       emit_arms(cases, s, is_boxed(actual(subject.ty)) && is_done_with(subject), t, tail)
-      t
+      if ty == TyNever { "0" } else { t }
     }
     KBlock(stmts) => {
       let value = for i in 0..stmts.len() with value = "0" { emit_expr(stmts[i], tail && i + 1 == stmts.len()) }

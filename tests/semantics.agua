@@ -283,3 +283,18 @@ test "parts of binary data" {
   assert b.digest(1) == b.copy_bytes(0, 7).digest(1)
   assert b.digest(1) != b.digest(2) && b.digest(1) != b.copy_bytes(0, 6).digest(1)
 }
+
+fn size_of_short(s: Str) -> Str fails Str {
+  if s.size() < 3 {
+    s
+  } else if s.size() < 5 {
+    if s == "four" { fail "four" } else { fail "other" }
+  } else {
+    match s.size() { 5 => fail "five", _ => fail "long" }
+  }
+}
+
+test "every branch fails" {
+  let show = for s in ["ab", "four", "abcd", "fives", "longer"] with out = [] { out.push(size_of_short(s) catch { e => "!${e}" }) }
+  assert show == ["ab", "!four", "!other", "!five", "!long"]
+}
