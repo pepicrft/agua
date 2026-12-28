@@ -31,9 +31,7 @@ fn tuist_pass(project: Project) -> Pass needs Clock, Files, Net, Process, Random
   if Process.variable("TUIST_TOKEN") != None {
     fixed_pass("TUIST_TOKEN", "Bearer ${needed("TUIST_TOKEN")?}")?
   } else {
-    let given = for name in ["TUIST_OIDC_TOKEN", "CIRCLE_OIDC_TOKEN_V2", "CIRCLE_OIDC_TOKEN", "BITRISE_OIDC_ID_TOKEN", "BITRISE_IDENTITY_TOKEN"] with given = "" {
-      if given == "" { setting(name).trim() } else { given }
-    }
+    let given = tuist_identity()
     let account = setting("TUIST_OIDC_ACCOUNT")
     if given != "" {
       tuist_job(given, account)?
@@ -45,6 +43,13 @@ fn tuist_pass(project: Project) -> Pass needs Clock, Files, Net, Process, Random
     } else {
       tuist_session()?
     }
+  }
+}
+
+// The identity that a job has without asking.
+fn tuist_identity() -> Str needs Process {
+  for name in ["TUIST_OIDC_TOKEN", "CIRCLE_OIDC_TOKEN_V2", "CIRCLE_OIDC_TOKEN", "BITRISE_OIDC_ID_TOKEN", "BITRISE_IDENTITY_TOKEN"] with given = "" {
+    if given == "" { setting(name).trim() } else { given }
   }
 }
 
@@ -86,8 +91,22 @@ fn tuist_machine(address: Str, project: Project, needs_tls: Bool, pass: Pass) ->
 // Tuist's own machines name a cache in their network, which has no TLS and is the only one they can reach.
 fn near_cache() -> Str needs Process { setting("TUIST_CACHE_ENDPOINT") }
 
+// After a refusal, a pass that an earlier command kept may be to blame.
+fn tuist_again(project: Project, pass: Pass, why: Str) -> Pass needs Clock, Files, Net, Process, Random fails Trouble {
+  if pass.until == 0 { fail Barred(why) }
+  pass_from(Tuist(project), true)?
+}
+
 fn tuist_cache(project: Project) -> Remote needs Clock, Files, Net, Process, Random fails Trouble {
-  let pass = tuist_pass(project)?
+  let pass = pass_from(Tuist(project), false)?
+  let found = tuist_cache_with(project, pass) catch {
+    Barred(why) => tuist_cache_with(project, tuist_again(project, pass, why)?)?
+    Down(why) => fail Down(why)
+  }
+  found
+}
+
+fn tuist_cache_with(project: Project, pass: Pass) -> Remote needs Clock, Files, Net, Process, Random fails Trouble {
   if near_cache() != "" {
     tuist_machine(near_cache(), project, false, pass)?
   } else {
@@ -104,7 +123,15 @@ fn tuist_cache(project: Project) -> Remote needs Clock, Files, Net, Process, Ran
 }
 
 fn tuist_worker(project: Project) -> Worker needs Clock, Files, Net, Process, Random fails Trouble {
-  let pass = tuist_pass(project)?
+  let pass = pass_from(Tuist(project), false)?
+  let found = tuist_worker_with(project, pass) catch {
+    Barred(why) => tuist_worker_with(project, tuist_again(project, pass, why)?)?
+    Down(why) => fail Down(why)
+  }
+  found
+}
+
+fn tuist_worker_with(project: Project, pass: Pass) -> Worker needs Clock, Files, Net, Process, Random fails Trouble {
   let said = ask_tuist(pass, "api/remote-execution/${project.account}/${project.name}/capabilities")?
   let image = json.text(said, "image")
   let server = json.text(said, "endpoint")

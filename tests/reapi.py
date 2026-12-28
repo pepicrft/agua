@@ -18,7 +18,7 @@ def is_welcome(given):
     if token.startswith("e30."):
         said = json.loads(base64.urlsafe_b64decode(token.split(".")[1] + "=="))["aud"]
         return bool(audiences & set([said] if isinstance(said, str) else said))
-    return given == "Bearer sesame"
+    return token in ("sesame", "kept", "old")
 
 # ---- Protocol Buffers ----
 

@@ -129,7 +129,12 @@ service that works by these standards needs no code in Agua.
 - **In a CI job, its identity comes before a session.** Struo looks for a session first. This way, the result does not depend on
   a file that happens to be there.
 
-Nothing is kept between commands, so each one signs in again.
+Getting a token takes up to a second, so a command keeps it for the next ones, in `sign-in` in the cache folder. That folder may
+end up in the cache of a CI service or a snapshot of a machine, and a runner may do one job after another as the same user. So the
+file is locked with ChaCha20-Poly1305, and the key comes from what the job itself was given: the token with which it asks GitHub
+or Amp for its identity, or an identity from a variable. Another job has another secret, and neither finds nor opens the file.
+Without such a secret, nothing is kept. That is also so for the session of the Tuist command line, which keeps its own, so that
+signing out works at once.
 
 ## How the standard library is linked
 

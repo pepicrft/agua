@@ -206,7 +206,7 @@ fn recall_grpc(s: Shared) -> Recalled needs Clock, Console, Files, Net, Process,
 // What a refusal leaves to try: the same with another pass, if there is one.
 fn another(r: Remote, why: Str) -> Remote needs Clock, Files, Net, Process, Random fails Trouble {
   if !can_renew(r) { fail Barred(why) }
-  signed_again(r)?
+  signed_again(r, true)?
 }
 
 fn recalled_grpc(s: Shared) -> Recalled needs Clock, Files, Net, Process, Random fails Trouble {

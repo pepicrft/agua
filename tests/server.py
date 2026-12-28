@@ -34,6 +34,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def refused(self):
         given = self.headers["Authorization"]
+        if given and given == self.headers["X-Refuse"]:
+            return True
         if self.path.startswith("/basic/"):
             return given != "Basic " + base64.b64encode(b"me:pass:word").decode()
         return self.path.startswith("/secret/") and not reapi.is_welcome(given)
@@ -59,6 +61,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if scope == "late" and first("late"):
             return self.answer(503)
         said = {"access_token": "sesame", "token_type": "Bearer", "expires_in": 3600}
+        if scope == "once" and not first("once"):
+            return self.answer(400, b'{"error": "invalid_grant"}')
+        if scope == "kept" and first("kept"):
+            said["access_token"] = "kept"
         if scope and scope.startswith("ended") and first(scope):
             said["access_token"] = "ended"
         if scope == "short":
@@ -70,16 +76,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path.startswith("/token/"):
             self.trade(self.path[7:], dict(urllib.parse.parse_qsl(body)))
         elif self.path == "/api/auth/oidc/token":
-            welcome = [{"token": "job"}, {"token": "orb", "account_handle": "acme"}]
+            welcome = [{"token": "job"}, {"token": "job-2"}, {"token": "orb", "account_handle": "acme"}]
             fine = json.loads(body) in welcome
-            self.answer(200 if fine else 401, b'{"access_token": "sesame", "expires_in": 3600}' if fine else b"{}")
+            token = "old" if "job-2" in body and first("job-2") else "sesame"
+            self.answer(200 if fine else 401, json.dumps({"access_token": token, "expires_in": 3600} if fine else {}).encode())
         else:
             self.answer(404)
 
     # What Tuist says about the project `app` of the account `acme`. Its machines are the servers in reapi.py.
     def tuist(self):
         grpc = f"localhost:{ports['-grpc']}"
-        if self.headers["Authorization"] != "Bearer sesame":
+        given = self.headers["Authorization"]
+        if given != "Bearer sesame" and not (given == "Bearer old" and first("old")):
             self.answer(401)
         elif self.path == "/api/cache/endpoints?account_handle=acme":
             self.answer(200, json.dumps({"endpoints": [f"http://{grpc}"]}).encode())
@@ -107,7 +115,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.answer(200, stored[self.path][:-1] + b"?" if spoiled else stored[self.path])
         elif self.path.startswith("/api/"):
             self.tuist()
-        elif self.path.startswith("/identity?v=1&audience=") and self.headers["Authorization"] == "Bearer runner":
+        elif self.path.startswith("/identity?v=1&audience=") and self.headers["Authorization"] in ("Bearer runner", "Bearer other"):
             self.answer(200, json.dumps({"value": identity(urllib.parse.unquote(self.path[23:]))}).encode())
         elif self.path in ("/.well-known/oauth-authorization-server/issuer", "/.well-known/oauth-authorization-server/liar"):
             self.describe(self.path.split("/")[-1])

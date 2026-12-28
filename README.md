@@ -128,7 +128,8 @@ here is only sent with TLS or to this machine.
 
 With `oidc`, the token comes from `AGUA_OIDC_TOKEN` if the job made one itself, as in GitLab, or else from GitHub Actions, which
 needs `permissions: id-token: write`, or from an Amp orb. It is for the address of the server, unless `AGUA_OIDC_AUDIENCE` names
-something else. Agua gets another one before it ends, and once more if the server refuses it.
+something else. Agua gets another one before it ends, and once more if the server refuses it. Later commands of the same job use it
+again: it is kept in the cache folder, locked with a secret that only this job has.
 
 Some services want that token traded for one of their own. Name their authorization server, and Agua finds out the rest:
 

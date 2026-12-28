@@ -8,6 +8,7 @@
 
 use ascii
 use base64
+use crypt
 use hash
 use http
 use json
@@ -19,13 +20,100 @@ struct Pass { value: Str, until: Int, from: Str }
 // Where a pass comes from: a variable, the identity of this job for an audience, or an account of Tuist.
 enum SignIn { Variables, Job(Str), Tuist(Project) }
 
-fn pass_from(s: SignIn) -> Pass needs Clock, Files, Net, Process, Random fails Trouble {
-  match s {
-    Variables => variable_pass(auth_kind()?)?
-    Job(audience) => job_pass(audience)?
-    Tuist(project) => tuist_pass(project)?
+// The pass that an earlier command of this job kept, or another one. One that was refused is not looked for again.
+fn pass_from(s: SignIn, was_refused: Bool) -> Pass needs Clock, Files, Net, Process, Random fails Trouble {
+  let mark = pass_mark(s)
+  let old = if was_refused { None } else { kept_pass(mark) }
+  match old {
+    Some(pass) => pass
+    None => {
+      let pass = match s {
+        Variables => variable_pass(auth_kind()?)?
+        Job(audience) => job_pass(audience)?
+        Tuist(project) => tuist_pass(project)?
+      }
+      keep_pass(mark, pass)
+      pass
+    }
   }
 }
+
+// ---- Between commands ----
+
+// Everything that a pass depends on, with a secret first that only this job has. Nothing if there is no such secret, or if
+// getting the pass takes no time.
+fn pass_mark(s: SignIn) -> List<Str> needs Process {
+  let mark = match s {
+    Variables => [""]
+    Job(audience) => {
+      let secret = job_secret(setting("AGUA_OIDC_TOKEN").trim())
+      [secret, "job", audience, setting("AGUA_OIDC_SERVER"), setting("AGUA_OIDC_GRANT"), setting("AGUA_OIDC_RESOURCE"), setting("AGUA_OIDC_SCOPE")]
+    }
+    Tuist(project) => {
+      let secret = if Process.variable("TUIST_TOKEN") == None { job_secret(tuist_identity()) } else { "" }
+      [secret, "tuist", tuist_server(), project.account, setting("TUIST_OIDC_ACCOUNT")]
+    }
+  }
+  if mark[0] == "" { [] } else { mark }
+}
+
+// What proves to the place where this runs that it is this job. It is long and random, and no other job gets it.
+fn job_secret(given: Str) -> Str needs Process {
+  if given != "" { given } else if is_on_github() { setting("ACTIONS_ID_TOKEN_REQUEST_TOKEN") } else if is_in_orb() { setting("AMP_WORKLOAD_IDENTITY_REQUEST_TOKEN") } else { "" }
+}
+
+fn pass_file(mark: List<Str>) -> Option<Str> needs Process {
+  match cache_folder() {
+    Some(folder) => if mark == [] { None } else { Some("${folder}/sign-in/${action_key(["name"] ++ mark)}") }
+    None => None
+  }
+}
+
+fn pass_key(mark: List<Str>) -> Bytes { hash.blake3(empty_bytes().push_text(action_key(["key"] ++ mark))) }
+
+// The file is of no use without the secret of the job. So it does not matter who else can read it, or whether the folder ends up
+// on another machine.
+fn keep_pass(mark: List<Str>, pass: Pass) needs Files, Process, Random {
+  match pass_file(mark) {
+    Some(file) => Files.replace(file, locked_pass(mark, pass, Random.bytes(12))) catch { _ => () }
+    None => ()
+  }
+}
+
+fn kept_pass(mark: List<Str>) -> Option<Pass> needs Clock, Files, Process {
+  match pass_file(mark) {
+    Some(file) => {
+      let data = Files.read_bytes(file) catch { _ => empty_bytes() }
+      match unlocked_pass(mark, data) {
+        Some(pass) => if Clock.now_ms() < pass.until { Some(pass) } else { None }
+        None => None
+      }
+    }
+    None => None
+  }
+}
+
+fn locked_pass(mark: List<Str>, pass: Pass, nonce: Bytes) -> Bytes {
+  let data = empty_bytes().push_bytes(pass.until, 8).push_bytes(pass.from.size(), 8).push_text(pass.from).push_text(pass.value)
+  nonce.push_all(crypt.lock(pass_key(mark), nonce, empty_bytes(), data))
+}
+
+// Nothing if the file is missing, damaged, or from another job.
+fn unlocked_pass(mark: List<Str>, data: Bytes) -> Option<Pass> {
+  if data.byte_count() < 28 {
+    None
+  } else {
+    match crypt.unlock(pass_key(mark), data.copy_bytes(0, 12), empty_bytes(), data.copy_bytes(12, data.byte_count())) {
+      Some(b) => {
+        let end = 16 + b.number_at(8, 8)
+        Some(Pass { value: b.copy_text(end, b.byte_count()), until: b.number_at(0, 8), from: b.copy_text(16, end) })
+      }
+      None => None
+    }
+  }
+}
+
+// ---- Variables ----
 
 // `bearer`, `basic`, `oidc`, or nothing.
 fn auth_kind() -> Str needs Process fails Trouble {
@@ -255,6 +343,17 @@ fn answered(r: http.Reply, who: Str) -> json.Value fails Trouble {
 }
 
 fn pair(name: Str, value: Str) -> http.Header { http.Header { name, value } }
+
+test "a kept pass opens for the job that kept it, and is not to be seen" {
+  let pass = Pass { value: "Bearer secret", until: 1700000000000, from: "x" }
+  let nonce = empty_bytes().push_text("123456789012")
+  let data = locked_pass(["a", "b"], pass, nonce)
+  assert unlocked_pass(["a", "b"], data) == Some(pass)
+  assert data.byte_count() == 12 + 16 + 1 + 13 + 16
+  for i in 0..data.byte_count() - 5 { assert data.copy_bytes(i, i + 6) != empty_bytes().push_text("secret") }
+  for other in [["a", "c"], ["c", "b"], ["ab", ""], ["a"]] { assert unlocked_pass(other, data) == None }
+  for i in 0..data.byte_count() { assert unlocked_pass(["a", "b"], data.set_bytes(i, bit_xor(data.byte_at(i), 1), 1)) == None && unlocked_pass(["a", "b"], data.copy_bytes(0, i)) == None }
+}
 
 test "what a token says" {
   let token = "e30.${base64.encode(empty_bytes().push_text("{\"aud\":\"a\",\"exp\":12.5}"))}.x"
