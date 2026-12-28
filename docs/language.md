@@ -184,6 +184,7 @@ fn status(address: Str) -> Int needs Clock, Files, Net, Random fails http.Error 
 | `hash` | `blake3`, `sha256`, `sha384`, `sha512`, all `(bytes) -> Bytes`; `hmac_sha256(key, data)`, `hex(bytes) -> Str` |
 | `http` | `Url`, `Header`, `Request`, `Reply`; `parse_url(text)`, `header(headers, name) -> Option<Str>`, `fetch(request, limit, timeout_ms) -> Reply`; `connect(url, roots, timeout_ms) -> Connection`, `exchange(connection, request, limit, timeout_ms) -> Answer` and `close(connection)` for several requests on one connection |
 | `http2` | `connect(url, roots, timeout_ms) -> Connection`, `request(connection, request, deadline) -> Connection`, `receive(connection, deadline) -> Received`, `close(connection)`. A part of a reply is a `Head(headers)`, `Data(bytes)` or `End` |
+| `json` | `parse(text) -> Value`, `field(value, name) -> Option<Value>`, `text(value, name) -> Option<Str>` |
 | `protobuf` | `put_number(bytes, id, n)`, `put_data(bytes, id, data)`, `put_text(bytes, id, text)`; `fields(bytes) -> List<Field>`, then `number(fields, id)`, `data(fields, id) -> Option<Bytes>`, `text(fields, id)` and `every(fields, id) -> List<Bytes>` |
 | `signature` | `is_valid(key, method, data, signature) -> Bool` for RSA and ECDSA |
 | `tls` | `start(socket, host, protocols, roots, timeout_ms) -> Session`, `send(session, data)`, `receive(session, deadline)`, `finish(session)`; `system_roots()` |

@@ -1,0 +1,97 @@
+// Finds the cache and the workers of a Tuist project. An address like `tuist://account/project` names it, and Tuist's server
+// says where the machines are that speak the Remote Execution API, and what they need to hear:
+// https://struo.run/docs/reference/infrastructure/cache#discovery-and-tenant-isolation
+
+use ascii
+use http
+use json
+
+struct Project { account: Str, name: Str }
+
+fn is_tuist(address: Str) -> Bool { address.starts_with("tuist://") }
+
+fn tuist_project(variable: Str, address: Str) -> Project fails Str {
+  let parts = address.slice(8, address.size()).split("/")
+  // Anything else could mean something in an address.
+  for p in parts { for i in 0..p.size() {
+    let c = p.byte(i)
+    if !(ascii.is_letter(c) || ascii.is_digit(c) || c == 45 || c == 95 || c == 46) { fail "${variable} is not of the form tuist://account/project" }
+  } }
+  if parts.len() != 2 || parts.contains("") || parts.contains(".") || parts.contains("..") { fail "${variable} is not of the form tuist://account/project" }
+  Project { account: parts[0], name: parts[1] }
+}
+
+fn tuist_token() -> Str needs Process fails Trouble {
+  let token = setting("TUIST_TOKEN")
+  if token == "" { fail Barred("a tuist:// address needs an account token in TUIST_TOKEN") }
+  token
+}
+
+fn ask_tuist(path: Str) -> json.Value needs Clock, Files, Net, Process, Random fails Trouble {
+  let named = setting("TUIST_URL")
+  let headers = [http.Header { name: "Authorization", value: "Bearer ${tuist_token()?}" }, http.Header { name: "x-tuist-feature-flags", value: "kura" }]
+  let server = remote_to("TUIST_URL", if named == "" { "https://tuist.dev" } else { named }, headers, "", true) catch { why => fail Barred(why) }
+  let got = ask_remote(server, "GET", path, empty_bytes(), 1000000) catch { e => fail Down("Tuist cannot be reached: ${e}") }
+  let _ = hung_up(got.remote)
+  match got.reply.status {
+    200 => ()
+    401 => fail Barred("Tuist refused TUIST_TOKEN (401)")
+    403 => fail Barred("Tuist does not let TUIST_TOKEN use this project, or the account has no remote execution (403)")
+    404 => fail Barred("Tuist knows no such account or project (404)")
+    n => fail Down("Tuist answered ${n}")
+  }
+  json.parse(got.reply.body.copy_text(0, got.reply.body.byte_count())) catch { _ => fail Down("Tuist's answer is not JSON") }
+}
+
+// A machine that Tuist named. The token goes there too, so it has to use TLS like any other.
+fn tuist_machine(address: Str, project: Project, needs_tls: Bool) -> Remote needs Files, Process fails Trouble {
+  let grpc = if address.starts_with("http") { "grpc${address.slice(4, address.size())}" } else { address }
+  let headers = [http.Header { name: "Authorization", value: "Bearer ${tuist_token()?}" }, http.Header { name: "x-tuist-account-handle", value: project.account }]
+  remote_to("the address that Tuist gave", grpc, headers, project.name, needs_tls) catch { why => fail Barred(why) }
+}
+
+// Tuist's own machines name a cache in their network, which has no TLS and is the only one they can reach.
+fn near_cache() -> Str needs Process { setting("TUIST_CACHE_ENDPOINT") }
+
+fn tuist_cache(project: Project) -> Remote needs Clock, Files, Net, Process, Random fails Trouble {
+  if near_cache() != "" {
+    tuist_machine(near_cache(), project, false)?
+  } else {
+    first_cache(project)?
+  }
+}
+
+fn first_cache(project: Project) -> Remote needs Clock, Files, Net, Process, Random fails Trouble {
+  match json.field(ask_tuist("api/cache/endpoints?account_handle=${project.account}")?, "endpoints") {
+    Some(json.Array(all)) => {
+      match all.get(0) {
+        Some(json.Text(address)) => tuist_machine(address, project, true)?
+        _ => fail Down("Tuist has no cache for this account")
+      }
+    }
+    _ => fail Down("Tuist did not say where its cache is")
+  }
+}
+
+fn tuist_worker(project: Project) -> Worker needs Clock, Files, Net, Process, Random fails Trouble {
+  let said = ask_tuist("api/remote-execution/${project.account}/${project.name}/capabilities")?
+  let image = json.text(said, "image")
+  let server = json.text(said, "endpoint")
+  // Machines outside of Tuist's network have an address of their own.
+  let outside = json.text(said, "client_cas_endpoint")
+  let cache = if outside == None { json.text(said, "cas_endpoint") } else { outside }
+  if image == None || server == None || cache == None { fail Down("Tuist did not say where its workers are") }
+  let platform = [pair("Arch", "amd64"), pair("OSFamily", "Linux"), pair("tuist-image", image.or(""))]
+  let files = if near_cache() == "" { tuist_machine(cache.or(""), project, true)? } else { tuist_machine(near_cache(), project, false)? }
+  Worker { cache: files, server: tuist_machine(server.or(""), project, true)?, platform }
+}
+
+fn pair(name: Str, value: Str) -> http.Header { http.Header { name, value } }
+
+test "the name of a project" {
+  let show = for a in ["tuist://acme/my-app.2", "tuist://acme", "tuist://acme/", "tuist://a/b/c", "tuist://a/..", "tuist://a/b?c", "tuist:///b", "tuist://a/b c"] with out = [] {
+    let p = tuist_project("A", a) catch { _ => Project { account: "", name: "" } }
+    out.push("${p.account} ${p.name}".trim())
+  }
+  assert show == ["acme my-app.2", "", "", "", "", "", "", ""]
+}

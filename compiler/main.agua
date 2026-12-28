@@ -404,7 +404,7 @@ fn said(command: Str) -> Str needs Files, Process {
 
 // Where the result belongs in the remote cache, if there is one. The C has everything in it that comes from the program and
 // from Agua. The rest is what clang makes of it: `how` with the flags and arguments, and the tools on this machine.
-fn shared_result(kind: Str, c: Str, how: List<Str>) -> Option<Shared> needs Console, Files, Process fails Str {
+fn shared_result(kind: Str, c: Str, how: List<Str>) -> Option<Shared> needs Clock, Console, Files, Net, Process, Random fails Str {
   match remote_cache()? {
     None => None
     Some(remote) => {

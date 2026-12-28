@@ -142,6 +142,7 @@ class Connection(socketserver.BaseRequestHandler):
             at += 5 + size
         self.stream, self.started = stream, False
         self.authorized = headers.get("authorization") == "Bearer sesame"
+        self.account = headers.get("x-tuist-account-handle")
         method = headers[":path"].removeprefix(SERVICE).split("/")[-1]
         status = (0, "")
         try:
@@ -166,6 +167,8 @@ class Connection(socketserver.BaseRequestHandler):
         instance = one(request, 1).decode()
         if instance == "secret" and not self.authorized:
             raise Failed(16, "who%20are%0Ayou")
+        if instance == "app" and not (self.authorized and self.account == "acme"):
+            raise Failed(7, "")
         return instance
 
     # ---- What the services do ----
@@ -211,6 +214,10 @@ class Connection(socketserver.BaseRequestHandler):
     def Execute(self, messages):
         instance, action = self.instance(messages[0]), name_of(one(messages[0], 6))
         first = (instance, action) not in seen
+        # Tuist's workers have to be asked for by their image.
+        if instance == "app":
+            wanted = [one(fields(p), 2) for p in fields(one(fields(blobs[action]), 10))[1]]
+            assert wanted == [b"amd64", b"Linux", b"image-1"]
         seen.add((instance, action))
         if instance == "busy" and first:
             raise Failed(8, "the queue is full")

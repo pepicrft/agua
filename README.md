@@ -112,6 +112,21 @@ takes longer than 10 minutes is stopped. If something goes wrong, the command fa
 
 Sending work only pays off when it takes long: one function compiles faster than a message travels.
 
+### Use Tuist
+
+[Tuist](https://tuist.dev) runs both for you. Name your project, and Agua asks Tuist's server for the addresses and the image of the
+workers:
+
+```sh
+export TUIST_TOKEN=... # an account token
+AGUA_REMOTE_CACHE=tuist://account/project agua test FILE
+AGUA_REMOTE_EXECUTION=tuist://account/project agua test FILE
+```
+
+The first line shares results, and the second runs the work on Tuist's Linux workers, which the account needs to have enabled.
+Agua does not read the session of `tuist auth login` yet. `TUIST_URL` names another server, and `TUIST_CACHE_ENDPOINT` a cache in the
+same network. The token is sent to that one even without TLS.
+
 The TLS in all of this is written in Agua and **unaudited**. See the [design notes](docs/design.md#how-tls-is-kept-small).
 
 The [language guide](docs/language.md) covers all of the syntax. The [design notes](docs/design.md) explain what Agua

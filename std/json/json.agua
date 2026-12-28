@@ -1,0 +1,165 @@
+// Reads JSON, after RFC 8259.
+
+use ascii
+
+pub enum Error { Malformed(Int) } // where, in bytes
+
+// A number keeps its text, since it may have a fraction or be larger than an `Int`.
+pub enum Value { Null, Flag(Bool), Number(Str), Text(Str), Array(List<Value>), Object(List<Member>) }
+pub struct Member { name: Str, value: Value }
+
+pub fn parse(text: Str) -> Value fails Error {
+  let r = value_at(text, blank_end(text, 0), 0)?
+  let end = blank_end(text, r.after)
+  if end != text.size() { fail Malformed(end) }
+  r.value
+}
+
+// The value of a name in an object. If the name is there twice, the last one counts.
+pub fn field(v: Value, name: Str) -> Option<Value> {
+  match v {
+    Object(all) => for m in all with found = None { if m.name == name { Some(m.value) } else { found } }
+    _ => None
+  }
+}
+
+// The text under a name, if there is one.
+pub fn text(v: Value, name: Str) -> Option<Str> {
+  match field(v, name) {
+    Some(Text(s)) => Some(s)
+    _ => None
+  }
+}
+
+struct Read { value: Value, after: Int }
+
+fn byte_or(s: Str, i: Int) -> Int { if i < s.size() { s.byte(i) } else { -1 } }
+
+fn blank_end(s: Str, i: Int) -> Int { if [32, 9, 10, 13].contains(byte_or(s, i)) { blank_end(s, i + 1) } else { i } }
+
+// `depth` keeps a hostile text from using up the stack.
+fn value_at(s: Str, i: Int, depth: Int) -> Read fails Error {
+  if depth > 100 { fail Malformed(i) }
+  let c = byte_or(s, i)
+  if c == 123 {
+    let first = blank_end(s, i + 1)
+    if byte_or(s, first) == 125 { Read { value: Object([]), after: first + 1 } } else { members(s, first, depth, [])? }
+  } else if c == 91 {
+    let first = blank_end(s, i + 1)
+    if byte_or(s, first) == 93 { Read { value: Array([]), after: first + 1 } } else { items(s, first, depth, [])? }
+  } else if c == 34 {
+    let t = text_at(s, i + 1, empty_bytes())?
+    Read { value: Text(t.text), after: t.after }
+  } else if s.has_at(i, "null") {
+    Read { value: Null, after: i + 4 }
+  } else if s.has_at(i, "true") {
+    Read { value: Flag(true), after: i + 4 }
+  } else if s.has_at(i, "false") {
+    Read { value: Flag(false), after: i + 5 }
+  } else {
+    let end = number_end(s, i)?
+    Read { value: Number(s.slice(i, end)), after: end }
+  }
+}
+
+fn items(s: Str, i: Int, depth: Int, out: List<Value>) -> Read fails Error {
+  let r = value_at(s, i, depth + 1)?
+  let all = out.push(r.value)
+  let end = blank_end(s, r.after)
+  match byte_or(s, end) {
+    44 => items(s, blank_end(s, end + 1), depth, all)?
+    93 => Read { value: Array(all), after: end + 1 }
+    _ => fail Malformed(end)
+  }
+}
+
+fn members(s: Str, i: Int, depth: Int, out: List<Member>) -> Read fails Error {
+  if byte_or(s, i) != 34 { fail Malformed(i) }
+  let name = text_at(s, i + 1, empty_bytes())?
+  let colon = blank_end(s, name.after)
+  if byte_or(s, colon) != 58 { fail Malformed(colon) }
+  let r = value_at(s, blank_end(s, colon + 1), depth + 1)?
+  let all = out.push(Member { name: name.text, value: r.value })
+  let end = blank_end(s, r.after)
+  match byte_or(s, end) {
+    44 => members(s, blank_end(s, end + 1), depth, all)?
+    125 => Read { value: Object(all), after: end + 1 }
+    _ => fail Malformed(end)
+  }
+}
+
+fn digits_end(s: Str, i: Int) -> Int fails Error {
+  if !ascii.is_digit(byte_or(s, i)) { fail Malformed(i) }
+  more_digits(s, i + 1)
+}
+fn more_digits(s: Str, i: Int) -> Int { if ascii.is_digit(byte_or(s, i)) { more_digits(s, i + 1) } else { i } }
+
+fn number_end(s: Str, i: Int) -> Int fails Error {
+  let start = if byte_or(s, i) == 45 { i + 1 } else { i }
+  let whole = if byte_or(s, start) == 48 { start + 1 } else { digits_end(s, start)? }
+  let part = if byte_or(s, whole) == 46 { digits_end(s, whole + 1)? } else { whole }
+  if byte_or(s, part) == 101 || byte_or(s, part) == 69 {
+    let sign = byte_or(s, part + 1)
+    digits_end(s, if sign == 43 || sign == 45 { part + 2 } else { part + 1 })?
+  } else {
+    part
+  }
+}
+
+struct Word { text: Str, after: Int }
+
+// The text up to the next quote.
+fn text_at(s: Str, i: Int, out: Bytes) -> Word fails Error {
+  let c = byte_or(s, i)
+  if c < 32 { fail Malformed(i) }
+  if c == 34 {
+    Word { text: out.copy_text(0, out.byte_count()), after: i + 1 }
+  } else if c != 92 {
+    text_at(s, i + 1, out.push_bytes(c, 1))?
+  } else {
+    let plain = match byte_or(s, i + 1) {
+      34 => 34
+      92 => 92
+      47 => 47
+      98 => 8
+      102 => 12
+      110 => 10
+      114 => 13
+      116 => 9
+      117 => -1
+      _ => fail Malformed(i)
+    }
+    if plain >= 0 {
+      text_at(s, i + 2, out.push_bytes(plain, 1))?
+    } else {
+      // Letters beyond the first 65,536 are written as two halves.
+      let first = code_at(s, i)?
+      let is_half = first >= 55296 && first < 57344
+      let second = if is_half { code_at(s, i + 6)? } else { 0 }
+      if is_half && (first >= 56320 || second < 56320 || second >= 57344) { fail Malformed(i) }
+      let code = if is_half { 65536 + (first - 55296) * 1024 + second - 56320 } else { first }
+      text_at(s, if is_half { i + 12 } else { i + 6 }, put_letter(out, code))?
+    }
+  }
+}
+
+fn code_at(s: Str, i: Int) -> Int fails Error {
+  if !s.has_at(i, "\\u") || i + 6 > s.size() { fail Malformed(i) }
+  match ascii.number(s.slice(i + 2, i + 6), 16) {
+    Some(n) => n
+    None => fail Malformed(i)
+  }
+}
+
+// UTF-8.
+fn put_letter(b: Bytes, c: Int) -> Bytes {
+  if c < 128 {
+    b.push_bytes(c, 1)
+  } else if c < 2048 {
+    b.push_bytes(192 + c / 64, 1).push_bytes(128 + c % 64, 1)
+  } else if c < 65536 {
+    b.push_bytes(224 + c / 4096, 1).push_bytes(128 + c / 64 % 64, 1).push_bytes(128 + c % 64, 1)
+  } else {
+    b.push_bytes(240 + c / 262144, 1).push_bytes(128 + c / 4096 % 64, 1).push_bytes(128 + c / 64 % 64, 1).push_bytes(128 + c % 64, 1)
+  }
+}

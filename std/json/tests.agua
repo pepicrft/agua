@@ -1,0 +1,28 @@
+fn read(s: Str) -> Option<Value> {
+  let v = some(s) catch { _ => None }
+  v
+}
+fn some(s: Str) -> Option<Value> fails Error { Some(parse(s)?) }
+
+test "values" {
+  assert read(" {\"a\" : [1, -2.50e+3 ,{}, []],\n\"b\":null,\"a\":true} ") == Some(Object([
+    Member { name: "a", value: Array([Number("1"), Number("-2.50e+3"), Object([]), Array([])]) },
+    Member { name: "b", value: Null }, Member { name: "a", value: Flag(true) },
+  ]))
+  let v = read("{\"x\":\"1\",\"y\":2,\"x\":\"3\"}").or(Null)
+  assert text(v, "x") == Some("3") && text(v, "y") == None && field(v, "y") == Some(Number("2")) && field(v, "z") == None && field(Null, "x") == None
+}
+
+test "texts" {
+  assert read("\"a\\\"\\\\\\/\\b\\f\\n\\r\\t é\"") != None
+  assert read("\"\\u0041\\u00e9\\u20AC\\ud83d\\ude00é\"") == Some(Text("Aé€😀é"))
+  assert read("\"\\\"\\\\\\/\\n\"") == Some(Text("\"\\/\n"))
+}
+
+test "what is not JSON" {
+  for bad in ["", " ", "{", "[", "[1", "[1,", "[1,]", "[1 2]", "{\"a\"}", "{\"a\":}", "{\"a\":1,}", "{a:1}", "{,}", "01", "-", "+1", "1.", ".5", "1e", "1e+", "nul", "True", "1 2", "\"", "\"a", "\"\n\"", "\"\\x\"", "\"\\", "\"\\u12\"", "\"\\u12g4\"", "\"\\ud83d\"", "\"\\ud83da\"", "\"\\ud83d\\u0041\"", "\"\\ude00\"", "'a'"] {
+    assert read(bad) == None
+  }
+  let deep = for _ in 0..100000 with s = "" { s ++ "[" }
+  assert read(deep) == None
+}

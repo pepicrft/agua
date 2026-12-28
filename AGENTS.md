@@ -51,7 +51,7 @@ A new feature should reuse an existing idea before adding one. Processes, for ex
   into units, looks them up in the cache and compiles the rest in parallel. For that, `native` and `values` write machine
   code through the layers in `machine`, and link it, while `emit` writes C. `live` makes the images
   that `dev` loads into a running program. `remote` shares what went through clang with other machines, and
-  `reapi` does so over gRPC and runs work on them.
+  `reapi` does so over gRPC and runs work on them. `tuist` asks Tuist where its machines are.
   `library` has the modules of the standard library and gives their names in full. `main` is the command line.
 - `std/` is the standard library, one folder for each module, with its tests beside it. A new module also goes into
   `library_names` and `library_text` in `compiler/library.agua`, and into `own_tests` in `tests/run.agua`. Mark only what

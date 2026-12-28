@@ -1,7 +1,7 @@
 # The web server for the network checks in tests/run.agua. `/secret/` needs a token, and `/damaged/` spoils data. It writes
 # its port to the file it is given, and that of the same with TLS to one with `-tls` after its name. `-grpc` and `-grpcs` are
 # those of the servers in reapi.py. It stops after five minutes.
-import http.server, os, ssl, sys, threading, time
+import http.server, json, os, ssl, sys, threading, time
 sys.dont_write_bytecode = True
 import reapi
 
@@ -20,6 +20,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def refused(self):
         return self.path.startswith("/secret/") and self.headers["Authorization"] != "Bearer sesame"
 
+    # What Tuist says about the project `app` of the account `acme`. Its machines are the servers in reapi.py.
+    def tuist(self):
+        grpc = f"localhost:{ports['-grpc']}"
+        if self.headers["Authorization"] != "Bearer sesame":
+            self.answer(401)
+        elif self.path == "/api/cache/endpoints?account_handle=acme":
+            self.answer(200, json.dumps({"endpoints": [f"http://{grpc}"]}).encode())
+        elif self.path == "/api/remote-execution/acme/app/capabilities":
+            said = {"image": "image-1", "max_concurrency": 1, "endpoint": f"grpc://{grpc}", "cas_endpoint": "grpc://inside:1"}
+            self.answer(200, json.dumps({**said, "client_cas_endpoint": f"grpc://{grpc}"}).encode())
+        elif "/away/" in self.path:
+            self.answer(200, json.dumps({"image": "i", "endpoint": "grpc://example.com", "cas_endpoint": "grpc://example.com"}).encode())
+        else:
+            self.answer(404)
+
     def do_PUT(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
         if self.refused():
@@ -34,6 +49,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif self.path in stored:
             spoiled = self.path.startswith("/damaged/v1.cas.")
             self.answer(200, stored[self.path][:-1] + b"?" if spoiled else stored[self.path])
+        elif self.path.startswith("/api/"):
+            self.tuist()
         elif self.path == "/chunked":
             self.send_response(200)
             self.send_header("Transfer-Encoding", "chunked")

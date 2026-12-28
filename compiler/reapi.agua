@@ -36,7 +36,7 @@ fn dialed(r: Remote, timeout_ms: Int) -> grpc.Channel needs Clock, Files, Net, R
 }
 
 fn trouble_of(s: grpc.Status) -> Trouble {
-  if s.code == 7 || s.code == 16 { Barred("the remote server refused this machine; check AGUA_REMOTE_CACHE_TOKEN and AGUA_REMOTE_HEADERS: ${said_by(s)}") } else { Down(said_by(s)) }
+  if s.code == 7 || s.code == 16 { Barred("the remote server refused this machine; check its token and headers: ${said_by(s)}") } else { Down(said_by(s)) }
 }
 
 fn said_by(s: grpc.Status) -> Str { if s.why == "" { "gRPC status ${s.code}" } else { "gRPC status ${s.code}, ${s.why}" } }

@@ -17,7 +17,7 @@ On Linux, Agua writes x86-64 and ARM64 executables itself, without a C compiler,
 | Executable | x86-64 | ARM64 | x86-64 through clang |
 |---|---|---|---|
 | `hello` | 4,665 bytes | 5,620 bytes | 10,096 bytes |
-| The compiler | 1,175,288 bytes | 1,284,296 bytes | 1,437,472 bytes |
+| The compiler | 1,199,094 bytes | 1,310,496 bytes | 1,466,616 bytes |
 
 Small programs against Zig 0.17.1 and Blood 0.0.24 on Linux x86-64. Each language uses its standard library and its
 setting for the smallest executable (`ReleaseSmall`, stripped and without threads, and `--opt z`). Memory is the peak.
@@ -95,8 +95,8 @@ local cache. An edit compiles again only what it touched, and callers only when 
   cached too, since the search is deterministic.
 - **Remote cache:** machines share passed tests and optimized builds, over the HTTP protocol of Struo or the Remote Execution
   API. See the [design notes](design.md#what-machines-share). TLS needs an audit before anyone should rely on it.
-- **Tuist:** its workers speak the Remote Execution API, but the addresses, the account and the image come from Tuist's own server.
-  Today they have to be given as variables. Next, Agua should ask that server itself, and be tried against the real service.
+- **Tuist:** an address like `tuist://account/project` finds its cache and its workers. Next: sign in with the session of the
+  Tuist CLI and the identity of a CI job, and remember the addresses, since asking takes about 200 ms each time.
 - **Units stay on one machine.** Sharing them only pays off once programs are much larger or hashing is much faster. Their keys
   need a cryptographic hash first, because today's digest does not resist someone who looks for collisions.
 - **Remote execution:** `agua test` and `agua build --optimize` run whole on a worker. See the

@@ -4,7 +4,7 @@
 // To keep names apart, everything a module declares is called `module.name` from the first look at its tokens on. The rest
 // of the compiler does not know about modules.
 
-fn library_names() -> List<Str> { ["ascii", "crypt", "dns", "grpc", "hash", "http", "http2", "protobuf", "signature", "tls", "x509"] }
+fn library_names() -> List<Str> { ["ascii", "crypt", "dns", "grpc", "hash", "http", "http2", "json", "protobuf", "signature", "tls", "x509"] }
 
 fn library_text(name: Str) -> Option<Str> {
   match name {
@@ -15,6 +15,7 @@ fn library_text(name: Str) -> Option<Str> {
     "hash" => Some(embed "../std/hash/hash.agua")
     "http" => Some(embed "../std/http/http.agua")
     "http2" => Some(embed "../std/http2/http2.agua")
+    "json" => Some(embed "../std/json/json.agua")
     "protobuf" => Some(embed "../std/protobuf/protobuf.agua")
     "signature" => Some(embed "../std/signature/signature.agua")
     "tls" => Some(embed "../std/tls/tls.agua")

@@ -27,48 +27,75 @@ fn remote_timeout() -> Int { 5000 }
 fn most_shared() -> Int { 268435456 }
 
 // The cache that the environment names, if any.
-fn remote_cache() -> Option<Remote> needs Console, Files, Process fails Str {
-  if setting("AGUA_REMOTE_CACHE") == "" {
+fn remote_cache() -> Option<Remote> needs Clock, Console, Files, Net, Process, Random fails Str {
+  let address = setting("AGUA_REMOTE_CACHE")
+  let token = if is_tuist(address) { "TUIST_TOKEN" } else { "AGUA_REMOTE_CACHE_TOKEN" }
+  if address == "" {
     None
-  } else if Process.variable("AGUA_REMOTE_CACHE_TOKEN") == Some("") {
+  } else if Process.variable(token) == Some("") {
     // This is what CI makes of a secret that a job may not see.
-    Console.print_error("the remote cache is not used: AGUA_REMOTE_CACHE_TOKEN is empty")
+    Console.print_error("the remote cache is not used: ${token} is empty")
     None
+  } else if is_tuist(address) {
+    found_cache(tuist_project("AGUA_REMOTE_CACHE", address)?) catch {
+      Barred(why) => fail why
+      Down(why) => {
+        let _ = not_used(why)
+        None
+      }
+    }
   } else {
     Some(remote_at("AGUA_REMOTE_CACHE")?)
   }
 }
 
+fn found_cache(p: Project) -> Option<Remote> needs Clock, Files, Net, Process, Random fails Trouble { Some(tuist_cache(p)?) }
+
 // The machines that the environment names for slow work, if any. They read files from the remote cache, which is the same
 // server if there is no other.
-fn remote_worker() -> Option<Worker> needs Files, Process fails Str {
-  if setting("AGUA_REMOTE_EXECUTION") == "" {
+fn remote_worker() -> Option<Worker> needs Clock, Files, Net, Process, Random fails Str {
+  let address = setting("AGUA_REMOTE_EXECUTION")
+  let other = setting("AGUA_REMOTE_CACHE")
+  if address == "" {
     None
   } else {
-    if Process.variable("AGUA_REMOTE_CACHE_TOKEN") == Some("") { fail "remote execution needs a token, but AGUA_REMOTE_CACHE_TOKEN is empty" }
-    let server = remote_at("AGUA_REMOTE_EXECUTION")?
-    let cache = if setting("AGUA_REMOTE_CACHE") == "" { server } else { remote_at("AGUA_REMOTE_CACHE")? }
-    if !server.is_grpc || !cache.is_grpc { fail "remote execution needs a server with gRPC, such as grpcs://example.com, and the same for AGUA_REMOTE_CACHE" }
-    let platform = pairs("AGUA_REMOTE_PLATFORM")?
+    let found = if is_tuist(address) {
+      if other != "" && other != address { fail "Tuist's workers only read from Tuist's cache, so AGUA_REMOTE_CACHE has to be the same as AGUA_REMOTE_EXECUTION" }
+      tuist_worker(tuist_project("AGUA_REMOTE_EXECUTION", address)?) catch {
+        Barred(why) => fail why
+        Down(why) => fail "remote execution failed: ${why}"
+      }
+    } else {
+      if Process.variable("AGUA_REMOTE_CACHE_TOKEN") == Some("") { fail "remote execution needs a token, but AGUA_REMOTE_CACHE_TOKEN is empty" }
+      if is_tuist(other) { fail "only Tuist's workers can use Tuist's cache, so AGUA_REMOTE_EXECUTION has to be the same as AGUA_REMOTE_CACHE" }
+      let server = remote_at("AGUA_REMOTE_EXECUTION")?
+      let cache = if other == "" { server } else { remote_at("AGUA_REMOTE_CACHE")? }
+      if !server.is_grpc || !cache.is_grpc { fail "remote execution needs a server with gRPC, such as grpcs://example.com, and the same for AGUA_REMOTE_CACHE" }
+      Worker { cache, server, platform: [] }
+    }
     // The protocol wants them in order.
+    let platform = found.platform ++ pairs("AGUA_REMOTE_PLATFORM")?
     let names = sort_strs(for p in platform with out = [] { out.push(p.name) })
     let sorted = for n in names with out = [] { for p in platform with out = out { if p.name == n && !out.contains(p) { out.push(p) } else { out } } }
-    Some(Worker { cache, server, platform: sorted })
+    Some(Worker { ..found, platform: sorted })
   }
 }
 
 fn setting(name: Str) -> Str needs Process { Process.variable(name).or("") }
 
 fn remote_at(name: Str) -> Remote needs Files, Process fails Str {
-  let address = setting(name)
   let token = setting("AGUA_REMOTE_CACHE_TOKEN")
   let more = pairs("AGUA_REMOTE_HEADERS")?
   for h in more { if !http.is_safe(h) { fail "AGUA_REMOTE_HEADERS has a header that cannot be sent: ${h.name}" } }
   let headers = if token == "" { more } else { more.push(http.Header { name: "Authorization", value: "Bearer ${token}" }) }
-  let url = remote_url(name, address, headers != [])?
+  remote_to(name, setting(name), headers, setting("AGUA_REMOTE_INSTANCE"), headers != [])?
+}
+
+fn remote_to(name: Str, address: Str, headers: List<http.Header>, instance: Str, needs_tls: Bool) -> Remote needs Files, Process fails Str {
+  let url = remote_url(name, address, needs_tls)?
   let read_only = setting("AGUA_REMOTE_CACHE_READ_ONLY")
   let roots = if url.secure { trusted_roots()? } else { [] }
-  Remote { url, is_grpc: address.starts_with("grpc"), instance: setting("AGUA_REMOTE_INSTANCE"), headers, writes: read_only == "" || read_only == "0", roots, open: None }
+  Remote { url, is_grpc: address.starts_with("grpc"), instance, headers, writes: read_only == "" || read_only == "0", roots, open: None }
 }
 
 // Reads `name=value,name=value`.
@@ -101,7 +128,7 @@ fn remote_url(name: Str, address: Str, has_secret: Bool) -> http.Url fails Str {
   let url = http.parse_url(plain) catch { _ => fail "${name} is not an address such as grpcs://example.com or http://localhost:8080" }
   if address.find_text("?", 0) != None || address.find_text("#", 0) != None { fail "${name} cannot contain `?` or `#`" }
   if is_grpc && url.path != "/" { fail "${name} cannot have a path after the server; AGUA_REMOTE_INSTANCE names an area on it" }
-  if has_secret && !url.secure && !is_this_machine(url.host) { fail "AGUA_REMOTE_CACHE_TOKEN and AGUA_REMOTE_HEADERS are only sent with TLS, or to this machine" }
+  if has_secret && !url.secure && !is_this_machine(url.host) { fail "${name} has no TLS, and a token or headers are only sent with TLS or to this machine" }
   http.Url { ..url, path: if url.path.ends_with("/") { url.path } else { "${url.path}/" } }
 }
 
