@@ -96,7 +96,7 @@ local cache. An edit compiles again only what it touched, and callers only when 
 - **Remote cache:** machines share passed tests and optimized builds, over the HTTP protocol of Struo or the Remote Execution
   API. See the [design notes](design.md#what-machines-share). TLS needs an audit before anyone should rely on it.
 - **Tuist:** an address like `tuist://account/project` finds its cache and its workers. Next: remember
-  the addresses and the token of a CI job, since asking for both takes up to a second for every command.
+  the addresses, since asking for them takes about 200 ms for every command.
 - **Units stay on one machine.** Sharing them only pays off once programs are much larger or hashing is much faster. Their keys
   need a cryptographic hash first, because today's digest does not resist someone who looks for collisions.
 - **Remote execution:** `agua test` and `agua build --optimize` run whole on a worker. See the

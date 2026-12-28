@@ -355,6 +355,7 @@ fn signing_in(under: Under, server: Str, grpc: Str) -> Int needs Console, Files,
   let own = "AGUA_OIDC_TOKEN=e30.eyJhdWQiOlsieCIsImFndWEiXX0.x"
   let basic = ["AGUA_REMOTE_AUTH=basic", "AGUA_REMOTE_USER=me", "AGUA_REMOTE_PASSWORD=pass:word"]
   let worker = ["AGUA_REMOTE_EXECUTION=${grpc}", "AGUA_REMOTE_INSTANCE=slow"]
+  let once = [issuer, "AGUA_OIDC_SCOPE=once"]
   let all = [
     Sharing { name: "a name and password are sent", at: "AGUA_REMOTE_CACHE=${server}/basic", args: basic ++ run, status: 0, says: passed },
     Sharing { name: "a name and password open the cache", at: "AGUA_REMOTE_CACHE=${server}/basic", args: basic ++ run, status: 0, says: hit },
@@ -375,6 +376,13 @@ fn signing_in(under: Under, server: Str, grpc: Str) -> Int needs Console, Files,
     Sharing { name: "a refused identity is an error without its reason", at: secret, args: job ++ [issuer, "AGUA_OIDC_SCOPE=none"] ++ run, status: 2, says: "the authorization server refused to sign this machine in (400, invalid_grant)\n" },
     Sharing { name: "an outage is tried again", at: secret, args: job ++ [issuer, "AGUA_OIDC_SCOPE=late"] ++ run, status: 0, says: hit },
     Sharing { name: "a token that ended early is replaced", at: secret, args: job ++ [issuer, "AGUA_OIDC_SCOPE=ended"] ++ run, status: 0, says: hit },
+    Sharing { name: "a token is there once", at: secret, args: job ++ once ++ run, status: 0, says: hit },
+    Sharing { name: "the next command has it too", at: secret, args: job ++ once ++ run, status: 0, says: hit },
+    Sharing { name: "another job does not", at: secret, args: job ++ once ++ ["ACTIONS_ID_TOKEN_REQUEST_TOKEN=other"] ++ run, status: 2, says: "the authorization server refused" },
+    Sharing { name: "nothing is kept without a cache", at: secret, args: job ++ once ++ ["AGUA_CACHE="] ++ run, status: 2, says: "the authorization server refused" },
+    Sharing { name: "a token to keep", at: secret, args: job ++ [issuer, "AGUA_OIDC_SCOPE=kept"] ++ run, status: 0, says: hit },
+    Sharing { name: "a kept token that is refused is replaced", at: secret, args: job ++ [issuer, "AGUA_OIDC_SCOPE=kept", "AGUA_REMOTE_HEADERS=x-refuse=Bearer kept"] ++ run, status: 0, says: hit },
+    Sharing { name: "the new one is kept instead", at: secret, args: job ++ [issuer, "AGUA_OIDC_SCOPE=kept", "AGUA_REMOTE_HEADERS=x-refuse=Bearer kept"] ++ run, status: 0, says: hit },
     Sharing { name: "a token is replaced before it ends", at: worker[0], args: job ++ [worker[1], issuer, "AGUA_OIDC_SCOPE=short"] ++ run, status: 0, says: "ran on a remote worker\n${passed}" },
     Sharing { name: "work goes on after a token ended early", at: worker[0], args: job ++ [worker[1], issuer, "AGUA_OIDC_SCOPE=ended-work"] ++ run, status: 0, says: hit },
     Sharing { name: "a result is stored after a token ended early", at: "AGUA_REMOTE_CACHE=${grpc}", args: job ++ [worker[1], issuer, "AGUA_OIDC_SCOPE=ended-cache"] ++ run, status: 0, says: passed },
@@ -412,6 +420,8 @@ fn tuist(under: Under, server: Str, near: Str) -> Int needs Console, Files, Proc
     Sharing { name: "an unknown project is an error", at: "AGUA_REMOTE_EXECUTION=tuist://acme/none", args: [token] ++ run, status: 2, says: "Tuist knows no such account or project (404)\n" },
     Sharing { name: "the token is not sent without TLS", at: "AGUA_REMOTE_EXECUTION=tuist://acme/away", args: [token] ++ run, status: 2, says: "the address that Tuist gave has no TLS" },
     Sharing { name: "the identity of a job opens the cache", at: "AGUA_REMOTE_CACHE=tuist://acme/app", args: ["TUIST_OIDC_TOKEN=job"] ++ run, status: 0, says: "from the remote cache\n${passed}" },
+    Sharing { name: "a token that Tuist takes once", at: "AGUA_REMOTE_CACHE=tuist://acme/app", args: ["TUIST_OIDC_TOKEN=job-2"] ++ run, status: 0, says: "from the remote cache\n${passed}" },
+    Sharing { name: "a kept token that Tuist refuses is replaced", at: "AGUA_REMOTE_CACHE=tuist://acme/app", args: ["TUIST_OIDC_TOKEN=job-2"] ++ run, status: 0, says: "from the remote cache\n${passed}" },
     Sharing { name: "an identity that Tuist does not know is an error", at: "AGUA_REMOTE_CACHE=tuist://acme/app", args: ["TUIST_OIDC_TOKEN=x"] ++ run, status: 2, says: "Tuist refused to sign this machine in (401)\n" },
     Sharing { name: "the identity of an orb names the account", at: "AGUA_REMOTE_EXECUTION=tuist://acme/app", args: [tools, "AMP_ORB=1"] ++ run, status: 0, says: "from the remote cache\n${passed}" },
     Sharing { name: "the session of the command line opens the cache", at: "AGUA_REMOTE_CACHE=tuist://acme/app", args: [tools] ++ run, status: 0, says: "from the remote cache\n${passed}" },

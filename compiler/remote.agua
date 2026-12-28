@@ -88,7 +88,7 @@ fn remote_at(name: Str) -> Remote needs Clock, Files, Net, Process, Random fails
   }
   let url = remote_url(name, setting(name), kind != "" || more != [])?
   let source = if kind == "oidc" { Job(job_audience(url)) } else { Variables }
-  remote_to(url, setting(name).starts_with("grpc"), more, setting("AGUA_REMOTE_INSTANCE"), source, pass_from(source)?)?
+  remote_to(url, setting(name).starts_with("grpc"), more, setting("AGUA_REMOTE_INSTANCE"), source, pass_from(source, false)?)?
 }
 
 fn remote_to(url: http.Url, is_grpc: Bool, headers: List<http.Header>, instance: Str, source: SignIn, pass: Pass) -> Remote needs Files, Process fails Trouble {
@@ -102,11 +102,11 @@ fn all_headers(r: Remote) -> List<http.Header> { if r.pass.value == "" { r.heade
 // Whether another pass could help where this one did not.
 fn can_renew(r: Remote) -> Bool { r.pass.until > 0 }
 
-fn signed_again(r: Remote) -> Remote needs Clock, Files, Net, Process, Random fails Trouble { Remote { ..r, pass: pass_from(r.source)? } }
+fn signed_again(r: Remote, was_refused: Bool) -> Remote needs Clock, Files, Net, Process, Random fails Trouble { Remote { ..r, pass: pass_from(r.source, was_refused)? } }
 
 // Work can take longer than a pass lasts, so this comes before every connection.
 fn current(r: Remote) -> Remote needs Clock, Files, Net, Process, Random fails Trouble {
-  if can_renew(r) && Clock.now_ms() >= r.pass.until { signed_again(r)? } else { r }
+  if can_renew(r) && Clock.now_ms() >= r.pass.until { signed_again(r, false)? } else { r }
 }
 
 // Reads `name=value,name=value`.
@@ -179,7 +179,7 @@ struct Got { remote: Remote, reply: http.Reply }
 // Asks once more with another pass if this one is refused, since a server may end one early.
 fn ask_remote(r: Remote, method: Str, name: Str, body: Bytes, limit: Int) -> Got needs Clock, Files, Net, Process, Random fails Trouble {
   let got = ask_once(current(r)?, method, name, body, limit)?
-  if is_refusal(got.reply) && can_renew(r) { ask_once(signed_again(hung_up(got.remote))?, method, name, body, limit)? } else { got }
+  if is_refusal(got.reply) && can_renew(r) { ask_once(signed_again(hung_up(got.remote), true)?, method, name, body, limit)? } else { got }
 }
 
 fn is_refusal(r: http.Reply) -> Bool { r.status == 401 || r.status == 403 }
