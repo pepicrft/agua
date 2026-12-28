@@ -1,4 +1,4 @@
-# Temporary: finds out why two builds of the same C differ on macOS.
+# Temporary: runs the checks on macOS alone.
 name: Release
 on:
   workflow_dispatch: {}
@@ -12,4 +12,5 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: sh probe.sh
+      - run: ./build.sh
+      - run: build/agua run tests/run.agua build/agua
